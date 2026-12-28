@@ -664,6 +664,7 @@ def layout_report(layout, revision):
         return jsonify(
             success=True,
             revision=revision,
+            clocking=layout.get_clocking_scheme_name(),
             width=layout.width(),
             height=layout.height(),
             inputs=layout.num_pis(),
@@ -702,6 +703,8 @@ def export_cell_layout(layout, _revision, technology):
     try:
         options = {}
         if technology == "sidb":
+            if not layout.is_clocking_scheme("2DDWAVE"):
+                return jsonify(success=False, error="Bestagon needs 2DDWave clocking. Try QCA or molecular QCA."), 422
             cells = apply_bestagon_library(hexagonalization(layout))
             count = cells.num_dots()
             if preview:

@@ -40,6 +40,7 @@ def test_inspector_uses_one_layout_for_timing_preview_and_download(client):
     post(client, "/save_verilog_code", {"code": HALF_ADDER})
     result = post(client, "/apply_orthogonal")
     report = client.get("/layout_report").get_json()
+    assert report["clocking"] == "2DDWAVE"
     assert report["gates"] == {"AND": 1, "XOR": 1}
     assert (report["criticalPath"], report["cyclesPerResult"]) == (10, 1)
     headers = {"X-Layout-Revision": report["revision"]}

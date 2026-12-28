@@ -284,8 +284,10 @@ kbd { color: #515a68; background: #f0f2f6; border: 1px solid #dde2ea; border-rad
 #cell-message { position: relative; margin: 0; padding: 24px; max-width: 44ch; color: var(--muted); font-size: 14px; text-align: center; }
 #cell-message:empty { display: none; }
 .cell-caption { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); }
-.cell-caption .btn { padding: 6px 9px; font-size: 13px; }
-.cell-caption [role=group] { display: flex; flex-shrink: 0; }
+.cell-caption [role=group] { display: flex; flex-shrink: 0; padding: 2px; background: #edf0f5; border-radius: 10px; }
+.cell-caption .btn { padding: 4px 10px; font-size: 13px; border: 0; border-radius: 8px; }
+.cell-caption .btn:enabled { color: var(--blue-dark); }
+.cell-caption .btn:hover:enabled { background: white; }
 .layout-report { border-left: 1px solid var(--line); padding-left: 24px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .layout-report h3 { font-weight: 650; font-size: 15px; margin: 3px 0 13px; }
 .layout-report h3:not(:first-child) { margin-top: 21px; padding-top: 18px; border-top: 1px solid var(--line); }

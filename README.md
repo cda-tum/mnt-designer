@@ -120,9 +120,9 @@ Select **Inspect** beside the layout dimensions to see the gate counts, critical
 terminals) and cycles per result. You can inspect the gate counts even while a layout is unfinished.
 
 Switch between **QCA ONE**, **molecular QCA (SIM(7))** and **SiDB (Bestagon)** to zoom in and save the drawing
-as SVG. Previews support up to 10,000 mapped cells and omit the empty SiDB lattice sites. Use **Export** for
-larger layouts or an SVG with the full lattice. QCADesigner (`.qca`) and SiQAD (`.sqd`) files are available
-from either menu.
+as SVG. Bestagon requires 2DDWave clocking. Previews support up to 10,000 mapped cells and omit empty SiDB
+lattice sites. Use **Export** for larger layouts or an SVG with the full lattice. QCADesigner (`.qca`) and
+SiQAD (`.sqd`) files are available from either menu.
 
 ## FGL compatibility
 

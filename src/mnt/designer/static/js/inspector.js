@@ -31,6 +31,7 @@ function setupLayoutInspector(downloadLayout) {
   function showReport(report) {
     rows(find("#layout-counts"), {
       Dimensions: report.width + " × " + report.height,
+      Clocking: report.clocking === "2DDWAVE" ? "2DDWave" : report.clocking,
       "Inputs / outputs": report.inputs + " / " + report.outputs,
       Wires: report.wires,
       Fanouts: report.fanouts,
