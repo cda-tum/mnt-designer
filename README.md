@@ -41,7 +41,7 @@ Related publication presented at DATE: [paper](https://www.cda.cit.tum.de/files/
 
 # Usage of MNT Designer
 
-MNT Designer supports Python 3.11–3.14 and uses the published [pyfiction](https://pypi.org/project/mnt.pyfiction/) 0.8.0 package.
+MNT Designer supports Python 3.11–3.14 and uses [pyfiction](https://pypi.org/project/mnt.pyfiction/) 0.9.x.
 
 ## Recommended: install with uv
 
@@ -90,22 +90,15 @@ Use `--help` to see the options, or choose another port and open the browser you
 $ mnt-designer --port 5053 --no-browser
 ```
 
+## FGL compatibility
+
+Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design
+rules before exporting. If a legacy layout has upper wires above empty tiles, Designer offers to move those wires
+to the ground layer in the exported copy. Open new exports with fiction 0.9.0 or later.
+
 ## SiDB gate design
 
-This optional feature needs a source build of pyfiction at
-[`509b20aa`](https://github.com/cda-tum/fiction/commit/509b20aa86e4fc24f71cad8f8d38eb5c4d72823c), the commit that introduced
-shared design timeouts. Standard installs use pyfiction 0.8.0 and provide all other tools, including Bestagon export.
-To enable gate design, clone this repository, create a separate Python 3.13 project environment, and launch Designer
-from that environment (not the standard `uv tool` installation):
-
-```console
-$ uv venv --python 3.13
-$ uv pip install --python .venv --override requirements-sidb-design.txt -e '.[test]'
-$ uv run --no-project --python .venv mnt-designer
-```
-
-This opt-in build requires a C++20 compiler. The pin deliberately excludes later, incompatible Python API changes.
-
+The standard installation includes SiDB gate design and shared search timeouts.
 Choose **Export → Design SiDB gates…** to synthesize SiDB implementations for the current gate-level layout.
 Gate design requires 2DDWave clocking and a layout without design-rule errors.
 Designer converts the layout to hexagonal form and offers SVG or SiQAD (`.sqd`) downloads. The gate-level layout and
@@ -139,14 +132,11 @@ $ uv run --no-project --python .venv mnt-designer
 ```
 
 Alternatively, activate a Python 3.11–3.14 virtual environment and use `python -m pip install -e '.[test]'`.
-The editable installation is needed to share the `mnt` namespace with pyfiction; setting `PYTHONPATH` alone is not sufficient.
 Run the repository checks with `pre-commit run --all-files` after installing [pre-commit](https://pre-commit.com/).
 
-Package CI builds with uv and the existing setuptools backend, tests wheel installs with uv and source installs with pip,
-and checks both `uv tool install` and `uvx` against the published pyfiction 0.8.0 dependency. Publishing is unchanged.
-A separate integration job builds the optional SiDB pin
-and checks native gate design and timeout handling. The native gate-design tests skip when that capability is absent;
-the remaining tests run with either build.
+CI tests the Designer wheel with uv and the source distribution with pip. It also checks `uv tool install` and `uvx`.
+The Python 3.13 integration job runs the test suite, including SiDB gate design and timeout handling, with the published
+pyfiction wheel.
 
 ## Hosting notes
 

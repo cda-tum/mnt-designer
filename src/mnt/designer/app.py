@@ -20,41 +20,29 @@ from flask import Flask, cli, jsonify, render_template, request, send_file, sess
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from mnt.designer import sidb_design
-from mnt.pyfiction import (
-    a_star,
+from mnt.pyfiction.layouts import cartesian_gate_layout, layout_input_port, obstructions
+from mnt.pyfiction.layouts.io import fgl_parsing_error, read_fgl_layout, write_dot_layout, write_fgl_layout
+from mnt.pyfiction.networks.io import read_network
+from mnt.pyfiction.physical_design import (
     apply_bestagon_library,
     apply_qca_one_library,
-    cartesian_gate_layout,
-    cartesian_obstruction_layout,
-    color_mode,
-    eq_type,
-    equivalence_checking,
-    equivalence_checking_stats,
-    gate_level_drvs,
     gold_cost_objective,
     gold_effort_mode,
     graph_oriented_layout_design,
-    graph_oriented_layout_design_params,
     hexagonalization,
     orthogonal,
     post_layout_optimization,
-    post_layout_optimization_params,
-    read_cartesian_fgl_layout,
-    read_technology_network,
     route_path,
-    write_dot_layout,
-    write_fgl_layout,
-    write_qca_layout_svg,
-    write_qca_layout_svg_params,
-    write_sidb_layout_svg,
-    write_sidb_layout_svg_params,
 )
+from mnt.pyfiction.physical_design.path_finding import a_star
+from mnt.pyfiction.qca.io import write_qca_layout_svg
+from mnt.pyfiction.sidb.io import write_sidb_layout_svg
+from mnt.pyfiction.verification import eq_type, equivalence_checking, equivalence_checking_stats, gate_level_drvs
 
 try:
-    from mnt.pyfiction import exact_cartesian, exact_params
-except (ImportError, AttributeError):
-    exact_params = None
-    exact_cartesian = None
+    from mnt.pyfiction.physical_design import exact
+except ImportError:
+    exact = None
 
 
 app = Flask(__name__)
@@ -117,57 +105,29 @@ def index():
         session["csrf_token"] = secrets.token_urlsafe(32)
     return render_template(
         "index.html",
-        sidb_gate_design_available=sidb_design.available(),
         sidb_timeout_seconds=sidb_design.MAX_TIMEOUT_MS // 1000,
     )
 
 
-@app.route("/create_layout", methods=["POST"])
-def create_layout():
+@app.post("/create_layout", defaults={"reset": False})
+@app.post("/reset_layout", defaults={"reset": True})
+def create_layout(reset):
     try:
         data = request.json
-        x = int(data.get("x")) - 1
-        y = int(data.get("y")) - 1
-        z = 1  # Default Z value
-        if x < 0 or y < 0:
+        width, height = int(data["x"]), int(data["y"])
+        if width < 1 or height < 1:
             return jsonify({"success": False, "error": "Layout dimensions must be positive."}), 400
 
         session_id = session["session_id"]
         layout = layouts.get(session_id)
-
-        if layout:
-            _, maximum = layout.bounding_box_2d()
-            if maximum.x > x or maximum.y > y:
+        extent = (width, height, 2)
+        if layout is None or reset:
+            layouts[session_id] = cartesian_gate_layout(extent, "2DDWave", "Layout")
+        else:
+            _, maximum = layout.bounding_box()
+            if maximum is not None and (maximum.x >= width or maximum.y >= height):
                 return jsonify({"success": False, "error": "Layout dimensions would hide existing gates."}), 400
-
-        if not layout:
-            # Create a new layout if one doesn't exist
-            layout = cartesian_obstruction_layout(cartesian_gate_layout((0, 0, 0), "2DDWave", "Layout"))
-            layouts[session_id] = layout
-
-        # Resize the existing layout
-        layout.resize((x, y, z))
-        return jsonify({"success": True})
-    except RequestEntityTooLarge:
-        raise
-    except Exception:
-        return _internal_error_response()
-
-
-@app.route("/reset_layout", methods=["POST"])
-def reset_layout():
-    try:
-        data = request.json
-        x = int(data.get("x")) - 1
-        y = int(data.get("y")) - 1
-        z = 1  # Default Z value
-        if x < 0 or y < 0:
-            return jsonify({"success": False, "error": "Layout dimensions must be positive."}), 400
-        layout = cartesian_obstruction_layout(cartesian_gate_layout((x, y, z), "2DDWave", "Layout"))
-
-        session_id = session["session_id"]
-        layouts[session_id] = layout
-
+            layout.resize(extent)
         return jsonify({"success": True})
     except RequestEntityTooLarge:
         raise
@@ -196,404 +156,124 @@ def reset_editor():
 
 
 def _gate_layer(layout, x, y):
-    # The editor projects both native layers onto one tile; an isolated upper wire is still editable.
-    return 1 if layout.z() > 0 and layout.is_empty_tile((x, y, 0)) else 0
+    # The editor projects both layers onto one tile. A lone upper wire is still editable.
+    return 1 if layout.layers() > 1 and layout.is_empty_tile((x, y, 0)) else 0
+
+
+def _crossing_layer(layout, x, y, gate_type, *, east):
+    # Imported crossings can use either layer order. Follow existing outputs first.
+    for z in (0, 1):
+        if layout.has_eastern_outgoing_signal((x, y, z)):
+            return z if east else 1 - z
+        if layout.has_southern_outgoing_signal((x, y, z)):
+            return 1 - z if east else z
+    from_west = east == (gate_type == "bufc")
+    for z in (0, 1):
+        if layout.has_western_incoming_signal((x, y, z)):
+            return z if from_west else 1 - z
+        if layout.has_northern_incoming_signal((x, y, z)):
+            return 1 - z if from_west else z
+    # In a newly placed crossing the upper wire faces east.
+    return int(east)
+
+
+def _source_object(layout, x, y, gate_type, target_x, target_y):
+    if gate_type in ("bufc", "bufk"):
+        if (target_x - x, target_y - y) not in ((1, 0), (0, 1)):
+            return None
+        z = _crossing_layer(layout, x, y, gate_type, east=x < target_x)
+    else:
+        z = _gate_layer(layout, x, y)
+    return layout.find_object((x, y, z))
+
+
+def _fanout_error(layout, source):
+    if source is None:
+        return "Source gate not found."
+    tile = layout.get_tile(source)
+    if layout.is_po(source):
+        limit = 0
+    elif layout.is_wire(source) and tile.z == 0 and (layout.layers() == 1 or layout.is_empty_tile((tile.x, tile.y, 1))):
+        limit = 2
+    else:
+        limit = 1
+    if layout.fanout_size(source) >= limit:
+        return f"Gate at {tile} cannot have more than {limit} outgoing connections."
+    return None
 
 
 @app.route("/place_gate", methods=["POST"])
 def place_gate():
     try:
         data = request.json
-        x = int(data["x"])
-        y = int(data["y"])
+        x, y = int(data["x"]), int(data["y"])
         gate_type = data["gate_type"]
         params = data["params"]
-        update_first = False
-        update_second = False
-
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
-        if not layout:
+        layout = layouts.get(session["session_id"])
+        if layout is None:
             return jsonify({"success": False, "error": "Layout not found."})
-
-        node = layout.get_node((x, y, _gate_layer(layout, x, y)))
-        if node != 0:
+        if not (0 <= x < layout.width() and 0 <= y < layout.height()):
+            return jsonify({"success": False, "error": "Tile is outside the layout."}), 400
+        if not layout.is_empty_tile((x, y, _gate_layer(layout, x, y))):
             return jsonify({"success": False, "error": "Tile already has a gate."})
 
-        if gate_type in ["bufc", "bufk"] and layout.z() == 0:
-            layout.resize((layout.x(), layout.y(), 1))
-
-        # Enforce incoming signal constraints
+        binary = {
+            "and": layout.create_and,
+            "or": layout.create_or,
+            "nor": layout.create_nor,
+            "xor": layout.create_xor,
+            "xnor": layout.create_xnor,
+        }
         if gate_type == "pi":
             if params:
                 return jsonify({"success": False, "error": "PI gate cannot have inputs."})
-            layout.create_pi("", (x, y))
-        elif gate_type in ["buf", "inv", "po"]:
-            if "first" not in params or "second" in params:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"{gate_type.upper()} gate requires exactly one input.",
-                    }
-                )
-            source_x = int(params["first"]["position"]["x"])
-            source_y = int(params["first"]["position"]["y"])
-            source_z = _gate_layer(layout, source_x, source_y)
-            source_gate_type = params["first"]["gate_type"]
-
-            if source_gate_type == "bufc":
-                if source_x < x:
-                    if layout.has_southern_outgoing_signal((source_x, source_y, 0)):
-                        source_z = 1
-                    elif layout.has_southern_outgoing_signal((source_x, source_y, 1)):
-                        source_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                            source_z = 1
-                        elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                            source_z = 0
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                elif source_y < y:
-                    if layout.has_eastern_outgoing_signal((source_x, source_y, 0)):
-                        source_z = 1
-                    elif layout.has_eastern_outgoing_signal((source_x, source_y, 1)):
-                        source_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                            source_z = 0
-                        elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                            source_z = 1
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                else:
-                    return jsonify({"success": False, "error": "Something went wrong."})
-
-            if source_gate_type == "bufk":
-                if source_x < x:
-                    if layout.has_southern_outgoing_signal((source_x, source_y, 0)):
-                        source_z = 1
-                    elif layout.has_southern_outgoing_signal((source_x, source_y, 1)):
-                        source_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                            source_z = 0
-                        elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                            source_z = 1
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                elif source_y < y:
-                    if layout.has_eastern_outgoing_signal((source_x, source_y, 0)):
-                        source_z = 1
-                    elif layout.has_eastern_outgoing_signal((source_x, source_y, 1)):
-                        source_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                            source_z = 1
-                        elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                            source_z = 0
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                else:
-                    return jsonify({"success": False, "error": "Something went wrong."})
-
-            source_node = layout.get_node((source_x, source_y, source_z))
-            if not source_node:
-                return jsonify({"success": False, "error": "Source gate not found."})
-
-            # Check if the gate already has inputs
-            existing_fanins = layout.fanins((x, y))
-            if existing_fanins:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"Gate at ({x}, {y}) cannot have more than 1 input.",
-                    }
-                )
-
-            # Determine allowed number of fanouts
-            existing_fanouts = layout.fanouts((source_x, source_y, source_z))
-            num_fanouts = len(existing_fanouts)
-
-            if layout.is_po(source_node):
-                max_fanouts = 0
-            elif layout.is_wire(source_node) and not source_z == 1:
-                max_fanouts = 2
-            else:
-                max_fanouts = 1
-
-            if num_fanouts >= max_fanouts:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"Gate at ({source_x}, {source_y}, {source_z}) cannot have more than {max_fanouts} outgoing connections.",
-                    }
-                )
-
-            if gate_type == "po":
-                layout.create_po(layout.make_signal(source_node), "", (x, y))
-            elif gate_type == "inv":
-                layout.create_not(layout.make_signal(source_node), (x, y))
-            elif gate_type == "buf":
-                layout.create_buf(layout.make_signal(source_node), (x, y))
-            if layout.fanout_size(source_node) == 2:
-                update_first = True
-        elif gate_type in ["and", "or", "nor", "xor", "xnor", "bufc", "bufk"]:
-            if "first" not in params or "second" not in params:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"{gate_type.upper()} gate requires exactly two inputs.",
-                    }
-                )
-            first_x = int(params["first"]["position"]["x"])
-            first_y = int(params["first"]["position"]["y"])
-            first_z = _gate_layer(layout, first_x, first_y)
-            first_source_gate_type = params["first"]["gate_type"]
-            if first_source_gate_type == "bufc":
-                if first_x < x:
-                    if layout.has_southern_outgoing_signal((first_x, first_y, 0)):
-                        first_z = 1
-                    elif layout.has_southern_outgoing_signal((first_x, first_y, 1)):
-                        first_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((first_x, first_y, 0)):
-                            first_z = 1
-                        elif layout.has_northern_incoming_signal((first_x, first_y, 1)):
-                            first_z = 0
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                elif first_y < y:
-                    if layout.has_eastern_outgoing_signal((first_x, first_y, 0)):
-                        first_z = 1
-                    elif layout.has_eastern_outgoing_signal((first_x, first_y, 1)):
-                        first_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((first_x, first_y, 0)):
-                            first_z = 0
-                        elif layout.has_northern_incoming_signal((first_x, first_y, 1)):
-                            first_z = 1
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                else:
-                    return jsonify({"success": False, "error": "Something went wrong."})
-
-            if first_source_gate_type == "bufk":
-                if first_x < x:
-                    if layout.has_southern_outgoing_signal((first_x, first_y, 0)):
-                        first_z = 1
-                    elif layout.has_southern_outgoing_signal((first_x, first_y, 1)):
-                        first_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((first_x, first_y, 0)):
-                            first_z = 0
-                        elif layout.has_northern_incoming_signal((first_x, first_y, 1)):
-                            first_z = 1
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                elif first_y < y:
-                    if layout.has_eastern_outgoing_signal((first_x, first_y, 0)):
-                        first_z = 1
-                    elif layout.has_eastern_outgoing_signal((first_x, first_y, 1)):
-                        first_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((first_x, first_y, 0)):
-                            first_z = 1
-                        elif layout.has_northern_incoming_signal((first_x, first_y, 1)):
-                            first_z = 0
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                else:
-                    return jsonify({"success": False, "error": "Something went wrong."})
-            second_x = int(params["second"]["position"]["x"])
-            second_y = int(params["second"]["position"]["y"])
-            second_z = _gate_layer(layout, second_x, second_y)
-            second_source_gate_type = params["second"]["gate_type"]
-            if second_source_gate_type == "bufc":
-                if second_x < x:
-                    if layout.has_southern_outgoing_signal((second_x, second_y, 0)):
-                        second_z = 1
-                    elif layout.has_southern_outgoing_signal((second_x, second_y, 1)):
-                        second_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((second_x, second_y, 0)):
-                            second_z = 1
-                        elif layout.has_northern_incoming_signal((second_x, second_y, 1)):
-                            second_z = 0
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                elif second_y < y:
-                    if layout.has_eastern_outgoing_signal((second_x, second_y, 0)):
-                        second_z = 1
-                    elif layout.has_eastern_outgoing_signal((second_x, second_y, 1)):
-                        second_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((second_x, second_y, 0)):
-                            second_z = 0
-                        elif layout.has_northern_incoming_signal((second_x, second_y, 1)):
-                            second_z = 1
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                else:
-                    return jsonify({"success": False, "error": "Something went wrong."})
-
-            if second_source_gate_type == "bufk":
-                if second_x < x:
-                    if layout.has_southern_outgoing_signal((second_x, second_y, 0)):
-                        second_z = 1
-                    elif layout.has_southern_outgoing_signal((second_x, second_y, 1)):
-                        second_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((second_x, second_y, 0)):
-                            second_z = 0
-                        elif layout.has_northern_incoming_signal((second_x, second_y, 1)):
-                            second_z = 1
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                elif second_y < y:
-                    if layout.has_eastern_outgoing_signal((second_x, second_y, 0)):
-                        second_z = 1
-                    elif layout.has_eastern_outgoing_signal((second_x, second_y, 1)):
-                        second_z = 0
-                    else:
-                        if layout.has_northern_incoming_signal((second_x, second_y, 0)):
-                            second_z = 1
-                        elif layout.has_northern_incoming_signal((second_x, second_y, 1)):
-                            second_z = 0
-                        else:
-                            return jsonify({"success": False, "error": "Something went wrong."})
-                else:
-                    return jsonify({"success": False, "error": "Something went wrong."})
-            first_node = layout.get_node((first_x, first_y, first_z))
-            second_node = layout.get_node((second_x, second_y, second_z))
-            if not first_node or not second_node:
-                return jsonify({"success": False, "error": "One or both source gates not found."})
-
-            # Check if the gate already has inputs
-            existing_fanins = layout.fanins((x, y))
-            if len(existing_fanins) >= 2:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"Gate at ({x}, {y}) cannot have more than 2 inputs.",
-                    }
-                )
-
-            for existing_fanin in existing_fanins:
-                # Determine allowed number of fanouts
-                existing_fanouts = layout.fanouts(existing_fanin)
-                num_fanouts = len(existing_fanouts)
-
-                if layout.is_po(existing_fanin):
-                    max_fanouts = 0
-                elif layout.is_wire(existing_fanin) and not existing_fanin.z == 1:
-                    max_fanouts = 2
-                else:
-                    max_fanouts = 1
-
-                if num_fanouts >= max_fanouts:
-                    return jsonify(
-                        {
-                            "success": False,
-                            "error": f"Gate at {existing_fanin} cannot have more than {max_fanouts} outgoing connections.",
-                        }
-                    )
-
-            # Determine allowed number of fanouts
-            existing_fanouts_first_node = layout.fanouts((first_x, first_y, first_z))
-            num_fanouts_first_node = len(existing_fanouts_first_node)
-
-            if layout.is_po(first_node):
-                max_fanouts_first_node = 0
-            elif layout.is_wire(first_node) and not first_z == 1:
-                max_fanouts_first_node = 2
-            else:
-                max_fanouts_first_node = 1
-
-            if num_fanouts_first_node >= max_fanouts_first_node:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"Gate at ({first_x}, {first_y}, {first_z}) cannot have more than {max_fanouts_first_node} outgoing connections.",
-                    }
-                )
-
-                # Determine allowed number of fanouts
-            existing_fanouts_second_node = layout.fanouts((second_x, second_y, second_z))
-            num_fanouts_second_node = len(existing_fanouts_second_node)
-
-            if layout.is_po(second_node):
-                max_fanouts_second_node = 0
-            elif layout.is_wire(second_node) and not second_z == 1:
-                max_fanouts_second_node = 2
-            else:
-                max_fanouts_second_node = 1
-
-            if num_fanouts_second_node >= max_fanouts_second_node:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": f"Gate at ({second_x}, {second_y}, {second_z}) cannot have more than {max_fanouts_second_node} outgoing connections.",
-                    }
-                )
-
-            if gate_type == "and":
-                layout.create_and(
-                    layout.make_signal(first_node),
-                    layout.make_signal(second_node),
-                    (x, y),
-                )
-            elif gate_type == "or":
-                layout.create_or(
-                    layout.make_signal(first_node),
-                    layout.make_signal(second_node),
-                    (x, y),
-                )
-            elif gate_type == "nor":
-                layout.create_nor(
-                    layout.make_signal(first_node),
-                    layout.make_signal(second_node),
-                    (x, y),
-                )
-            elif gate_type == "xor":
-                layout.create_xor(
-                    layout.make_signal(first_node),
-                    layout.make_signal(second_node),
-                    (x, y),
-                )
-            elif gate_type == "xnor":
-                layout.create_xnor(
-                    layout.make_signal(first_node),
-                    layout.make_signal(second_node),
-                    (x, y),
-                )
-            elif gate_type in ["bufc", "bufk"]:
-                # The upper wire always faces east: west input for straight, north input for bent crossings.
-                upper_is_first = first_x < x if gate_type == "bufc" else first_y < y
-                lower_node, upper_node = (second_node, first_node) if upper_is_first else (first_node, second_node)
-                layout.create_buf(layout.make_signal(lower_node), (x, y, 0))
-                layout.create_buf(layout.make_signal(upper_node), (x, y, 1))
-                layout.obstruct_coordinate((x, y, 1))
-            if layout.fanout_size(first_node) == 2:
-                update_first = True
-            if layout.fanout_size(second_node) == 2:
-                update_second = True
+        elif gate_type in ("buf", "inv", "po"):
+            if set(params) != {"first"}:
+                return jsonify({"success": False, "error": f"{gate_type.upper()} gate requires exactly one input."})
+        elif gate_type in binary or gate_type in ("bufc", "bufk"):
+            if set(params) != {"first", "second"}:
+                return jsonify({"success": False, "error": f"{gate_type.upper()} gate requires exactly two inputs."})
         else:
             return jsonify({"success": False, "error": f"Unsupported gate type: {gate_type}"})
 
-        layout.obstruct_coordinate((x, y, 0))
+        sources = []
+        for key in ("first", "second"):
+            if key not in params:
+                continue
+            position = params[key]["position"]
+            source = _source_object(layout, int(position["x"]), int(position["y"]), params[key]["gate_type"], x, y)
+            if error := _fanout_error(layout, source):
+                return jsonify({"success": False, "error": error})
+            if source in sources:
+                return jsonify({"success": False, "error": "Choose two different inputs."})
+            sources.append(source)
 
-        return (
-            jsonify(
-                {
-                    "success": True,
-                    "updateFirstBufToFanout": update_first,
-                    "updateSecondBufToFanout": update_second,
-                }
-            ),
-            200,
+        if gate_type == "pi":
+            layout.create_pi("", (x, y))
+        elif gate_type == "po":
+            layout.create_po(sources[0], "", (x, y))
+        elif gate_type == "inv":
+            layout.create_not(sources[0], (x, y))
+        elif gate_type == "buf":
+            layout.create_buf(sources[0], (x, y))
+        elif gate_type in binary:
+            binary[gate_type](*sources, (x, y))
+        else:
+            if layout.layers() == 1:
+                layout.resize((layout.width(), layout.height(), 2))
+            first = layout.get_tile(sources[0])
+            upper_is_first = first.x < x if gate_type == "bufc" else first.y < y
+            lower, upper = reversed(sources) if upper_is_first else sources
+            layout.create_buf(lower, (x, y, 0))
+            layout.create_buf(upper, (x, y, 1))
+
+        return jsonify(
+            {
+                "success": True,
+                "updateFirstBufToFanout": len(sources) >= 1 and layout.fanout_size(sources[0]) == 2,
+                "updateSecondBufToFanout": len(sources) == 2 and layout.fanout_size(sources[1]) == 2,
+            }
         )
-
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -604,296 +284,92 @@ def place_gate():
 def delete_gate():
     try:
         data = request.json
-        x = int(data["x"])
-        y = int(data["y"])
-
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
-        if not layout:
+        x, y = int(data["x"]), int(data["y"])
+        layout = layouts.get(session["session_id"])
+        if layout is None:
             return jsonify({"success": False, "error": "Layout not found."})
 
         found = False
-        for z in (1, 0) if layout.z() > 0 else (0,):
-            tile = (x, y, z)
-            if layout.is_empty_tile(tile):
-                continue
-            found = True
-            outgoing_tiles = layout.fanouts(tile)
-            layout.clear_tile(tile)
-            layout.clear_obstructed_coordinate(tile)
-            for outgoing_tile in outgoing_tiles:
-                incoming_tiles = layout.fanins(outgoing_tile)
-                incoming_signals = [layout.make_signal(layout.get_node(inp)) for inp in incoming_tiles if inp != tile]
-                layout.move_node(layout.get_node(outgoing_tile), outgoing_tile, incoming_signals)
-
-        if found:
-            return jsonify({"success": True})
-        else:
+        for z in reversed(range(layout.layers())):
+            node = layout.find_object((x, y, z))
+            if node is not None:
+                layout.remove(node)
+                found = True
+        if not found:
             return jsonify({"success": False, "error": "Gate not found at the specified position."})
+        return jsonify({"success": True})
     except RequestEntityTooLarge:
         raise
     except Exception:
         return _internal_error_response()
 
 
+def _unpaired_wires(layout):
+    """Legacy FGL can place a wire on the crossing layer above an empty tile."""
+    if layout.layers() > 1:
+        for wire in layout.wires():
+            tile = layout.get_tile(wire)
+            if tile.z == 1 and layout.is_empty_tile((tile.x, tile.y)):
+                yield wire, (tile.x, tile.y)
+
+
 @app.route("/connect_gates", methods=["POST"])
 def connect_gates():
     try:
         data = request.json
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
-        if not layout:
+        layout = layouts.get(session["session_id"])
+        if layout is None:
             return jsonify({"success": False, "error": "Layout not found."})
 
-        source_x = int(data["source_x"])
-        source_y = int(data["source_y"])
-        source_z = _gate_layer(layout, source_x, source_y)
-        source_gate_type = data["source_gate_type"]
-        target_x = int(data["target_x"])
-        target_y = int(data["target_y"])
-        target_z = _gate_layer(layout, target_x, target_y)
-        target_gate_type = data["target_gate_type"]
-        find_path = data["find_path"]
-
-        if source_gate_type == "bufc":
-            if find_path:
+        sx, sy = int(data["source_x"]), int(data["source_y"])
+        tx, ty = int(data["target_x"]), int(data["target_y"])
+        source_type, target_type = data["source_gate_type"], data["target_gate_type"]
+        if source_type in ("bufc", "bufk") or target_type in ("bufc", "bufk"):
+            if data["find_path"]:
                 return jsonify(
-                    {
-                        "success": False,
-                        "error": "Source gate is a crossing and the outgoing direction cannot be specified, create a connected buffer first.",
-                    }
+                    {"success": False, "error": "Create a connected buffer next to the crossing before routing."}
                 )
-            if source_x < target_x:
-                if layout.has_southern_outgoing_signal((source_x, source_y, 0)):
-                    source_z = 1
-                elif layout.has_southern_outgoing_signal((source_x, source_y, 1)):
-                    source_z = 0
-                else:
-                    if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                        source_z = 1
-                    elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                        source_z = 0
-                    else:
-                        source_z = 0
-            elif source_y < target_y:
-                if layout.has_eastern_outgoing_signal((source_x, source_y, 0)):
-                    source_z = 1
-                elif layout.has_eastern_outgoing_signal((source_x, source_y, 1)):
-                    source_z = 0
-                else:
-                    if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                        source_z = 0
-                    elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                        source_z = 1
-                    else:
-                        source_z = 0
-            else:
-                return jsonify({"success": False, "error": "Something went wrong."})
+            if (tx - sx, ty - sy) not in ((1, 0), (0, 1)):
+                return jsonify({"success": False, "error": "Crossing connections must run east or south."})
 
-        if source_gate_type == "bufk":
-            if find_path:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": "Source gate is a crossing and the outgoing direction cannot be specified, create a connected buffer first.",
-                    }
-                )
-            if source_x < target_x:
-                if layout.has_southern_outgoing_signal((source_x, source_y, 0)):
-                    source_z = 1
-                elif layout.has_southern_outgoing_signal((source_x, source_y, 1)):
-                    source_z = 0
-                else:
-                    if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                        source_z = 0
-                    elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                        source_z = 1
-                    else:
-                        source_z = 0
-            elif source_y < target_y:
-                if layout.has_eastern_outgoing_signal((source_x, source_y, 0)):
-                    source_z = 1
-                elif layout.has_eastern_outgoing_signal((source_x, source_y, 1)):
-                    source_z = 0
-                else:
-                    if layout.has_northern_incoming_signal((source_x, source_y, 0)):
-                        source_z = 1
-                    elif layout.has_northern_incoming_signal((source_x, source_y, 1)):
-                        source_z = 0
-                    else:
-                        source_z = 0
-            else:
-                return jsonify({"success": False, "error": "Something went wrong."})
-
-        if target_gate_type == "bufc":
-            if find_path:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": "Target gate is a crossing and the incoming direction cannot be specified, create a connected buffer first.",
-                    }
-                )
-            if source_x < target_x:
-                if layout.has_southern_outgoing_signal((target_x, target_y, 0)):
-                    target_z = 1
-                elif layout.has_southern_outgoing_signal((target_x, target_y, 1)):
-                    target_z = 0
-                else:
-                    if layout.has_northern_incoming_signal((target_x, target_y, 0)):
-                        target_z = 1
-                    elif layout.has_northern_incoming_signal((target_x, target_y, 1)):
-                        target_z = 0
-                    else:
-                        target_z = 0
-            elif source_y < target_y:
-                if layout.has_eastern_outgoing_signal((target_x, target_y, 0)):
-                    target_z = 1
-                elif layout.has_eastern_outgoing_signal((target_x, target_y, 1)):
-                    target_z = 0
-                else:
-                    if layout.has_western_incoming_signal((target_x, target_y, 0)):
-                        target_z = 1
-                    elif layout.has_western_incoming_signal((target_x, target_y, 1)):
-                        target_z = 0
-                    else:
-                        target_z = 0
-            else:
-                return jsonify({"success": False, "error": "Something went wrong."})
-
-        if target_gate_type == "bufk":
-            if find_path:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": "Target gate is a crossing and the incoming direction cannot be specified, create a connected buffer first.",
-                    }
-                )
-            if source_x < target_x:
-                if layout.has_southern_outgoing_signal((target_x, target_y, 0)):
-                    target_z = 0
-                elif layout.has_southern_outgoing_signal((target_x, target_y, 1)):
-                    target_z = 1
-                else:
-                    if layout.has_northern_incoming_signal((target_x, target_y, 0)):
-                        target_z = 1
-                    elif layout.has_northern_incoming_signal((target_x, target_y, 1)):
-                        target_z = 0
-                    else:
-                        target_z = 0
-            elif source_y < target_y:
-                if layout.has_eastern_outgoing_signal((target_x, target_y, 0)):
-                    target_z = 0
-                elif layout.has_eastern_outgoing_signal((target_x, target_y, 1)):
-                    target_z = 1
-                else:
-                    if layout.has_western_incoming_signal((target_x, target_y, 0)):
-                        target_z = 1
-                    elif layout.has_western_incoming_signal((target_x, target_y, 1)):
-                        target_z = 0
-                    else:
-                        target_z = 0
-            else:
-                return jsonify({"success": False, "error": "Something went wrong."})
-
-        source_node = layout.get_node((source_x, source_y, source_z))
-        target_node = layout.get_node((target_x, target_y, target_z))
-
-        if not source_node:
-            return jsonify({"success": False, "error": "Source gate not found."})
-        if not target_node:
+        source = _source_object(layout, sx, sy, source_type, tx, ty)
+        if error := _fanout_error(layout, source):
+            return jsonify({"success": False, "error": error})
+        if target_type in ("bufc", "bufk"):
+            east = (sx < tx) == (target_type == "bufc")
+            tz = _crossing_layer(layout, tx, ty, target_type, east=east)
+        else:
+            tz = _gate_layer(layout, tx, ty)
+        target = layout.find_object((tx, ty, tz))
+        if target is None:
             return jsonify({"success": False, "error": "Target gate not found."})
 
-        # Determine allowed number of fanouts
-        existing_fanouts = layout.fanouts((source_x, source_y, source_z))
-        num_fanouts = len(existing_fanouts)
-
-        if layout.is_po(source_node):
-            max_fanouts = 0
-        elif layout.is_wire(source_node) and not source_z == 1:
-            max_fanouts = 2
-        else:
-            max_fanouts = 1
-
-        if num_fanouts >= max_fanouts:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": f"Gate at ({source_x}, {source_y}, {source_z}) cannot have more than {max_fanouts} outgoing connections.",
-                }
-            )
-
-        # Determine allowed number of fanins
-        existing_fanins = layout.fanins((target_x, target_y, target_z))
-        num_fanins = len(existing_fanins)
-
-        if layout.is_pi(target_node):
-            max_fanins = 0
-        elif layout.is_wire(target_node) or layout.is_inv(target_node):
-            max_fanins = 1
-        else:
-            max_fanins = 2
-
-        if num_fanins >= max_fanins:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": f"Gate at ({target_x}, {target_y}, {target_z}) cannot have more than {max_fanins} incoming connections.",
-                }
-            )
-
-        if (source_x, source_y, source_z) in existing_fanins:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": f"Gate at ({target_x}, {target_y}, {target_z}) is already connected to ({source_x}, {source_y}, {source_z}.",
-                }
-            )
-        else:
-            if not find_path:
-                existing_fanins.append((source_x, source_y, source_z))
-
-        incoming_signals = []
-        for fanin in existing_fanins:
-            incoming_signals.append(layout.make_signal(layout.get_node(fanin)))
-
-        if find_path:
-            path = a_star(layout, (source_x, source_y, source_z), (target_x, target_y, target_z))
-
+        inputs = layout.inputs(target)
+        if source == target or source in inputs:
+            return jsonify({"success": False, "error": "Choose two distinct, unconnected gates."})
+        if None not in inputs:
+            return jsonify({"success": False, "error": "The target gate has no free inputs."})
+        port = layout_input_port(target, inputs.index(None))
+        if data["find_path"]:
+            # A* sees empty ground tiles, but the editor displays both layers on one grid.
+            blocked = obstructions()
+            for _, tile in _unpaired_wires(layout):
+                blocked.obstruct_coordinate(tile)
+            path = a_star(layout, layout.get_tile(source), layout.get_tile(target), obstructions=blocked)
             if not path:
-                return jsonify(
-                    {
-                        "success": False,
-                        "error": "No (crossing-free) path found between the selected gates.",
-                    }
-                )
+                return jsonify({"success": False, "error": "No (crossing-free) path found between the selected gates."})
+            route_path(layout, path, port)
+            coordinates = [(coord.x, coord.y) for coord in path]
         else:
-            path = [(source_x, source_y, source_z), (target_x, target_y, target_z)]
+            layout.connect(source, port)
+            coordinates = [(sx, sy), (tx, ty)]
 
-        if find_path:
-            route_path(layout, path)
-        else:
-            layout.move_node(target_node, (target_x, target_y, target_z), incoming_signals)
-
-        if layout.fanout_size(source_node) == 2:
-            update = True
-        else:
-            update = False
-
-        if find_path:
-            for coord in path:
-                layout.obstruct_coordinate(coord)
-
-        return (
-            jsonify(
-                {
-                    "success": True,
-                    "updateBufToFanout": update,
-                    "path": [(coord.x, coord.y) for coord in path]
-                    if data["find_path"]
-                    else [(source_x, source_y), (target_x, target_y)],
-                }
-            ),
-            200,
+        return jsonify(
+            {
+                "success": True,
+                "updateBufToFanout": layout.fanout_size(source) == 2,
+                "path": coordinates,
+            }
         )
     except RequestEntityTooLarge:
         raise
@@ -905,81 +381,35 @@ def connect_gates():
 def move_gate():
     try:
         data = request.json
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
-        if not layout:
+        layout = layouts.get(session["session_id"])
+        if layout is None:
             return jsonify({"success": False, "error": "Layout not found."})
 
-        source_x = int(data["source_x"])
-        source_y = int(data["source_y"])
-        source_gate_type = data["source_gate_type"]
-        source_z = _gate_layer(layout, source_x, source_y) if source_gate_type not in ("bufc", "bufk") else 1
-        source = (source_x, source_y, source_z)
-        target_x = int(data["target_x"])
-        target_y = int(data["target_y"])
-        target_z = source_z
-        target = (target_x, target_y, target_z)
-
-        if not (0 <= target_x <= layout.x() and 0 <= target_y <= layout.y()):
+        sx, sy = int(data["source_x"]), int(data["source_y"])
+        tx, ty = int(data["target_x"]), int(data["target_y"])
+        if not (0 <= tx < layout.width() and 0 <= ty < layout.height()):
             return jsonify({"success": False, "error": "Target tile is outside the layout."}), 400
-        if not layout.is_empty_tile((target_x, target_y, 0)) or not layout.is_empty_tile((target_x, target_y, 1)):
+        if any(not layout.is_empty_tile((tx, ty, z)) for z in range(layout.layers())):
             return jsonify({"success": False, "error": "Target tile already has a gate."}), 400
-        if source_gate_type in ("bufc", "bufk") and layout.is_empty_tile((source_x, source_y, 0)):
+
+        nodes = [layout.find_object((sx, sy, z)) for z in range(layout.layers())]
+        if all(node is None for node in nodes):
+            return jsonify({"success": False, "error": "Source gate not found."})
+        if data["source_gate_type"] in ("bufc", "bufk") and (len(nodes) < 2 or None in nodes):
             return jsonify({"success": False, "error": "Crossing gate is incomplete."}), 400
 
-        source_node = layout.get_node(source)
+        # Moving in the editor detaches the old wires. Native moves preserve connections.
+        for z, node in enumerate(nodes):
+            if node is None:
+                continue
+            for port in layout.sinks(node):
+                layout.disconnect(port)
+            for index, source in enumerate(layout.inputs(node)):
+                if source is not None:
+                    layout.disconnect(layout_input_port(node, index))
+            layout.move_object(node, (tx, ty, z))
 
-        if not source_node:
-            return jsonify({"success": False, "error": "Source gate not found."})
-
-        # Find all gates that use this node as an input signal
-        outgoing_tiles = layout.fanouts(source)
-
-        layout.move_node(source_node, target, [])
-        layout.clear_obstructed_coordinate(source)
-        layout.obstruct_coordinate(target)
-
-        # Update signals for dependent nodes
-        for outgoing_tile in outgoing_tiles:
-            # Get the other input signals, if any
-            incoming_tiles = layout.fanins(outgoing_tile)
-            incoming_signals = [layout.make_signal(layout.get_node(inp)) for inp in incoming_tiles if inp != source]
-            layout.move_node(layout.get_node(outgoing_tile), outgoing_tile, incoming_signals)
-
-        if source_gate_type in ("bufc", "bufk"):
-            source_z = 0
-            source = (source_x, source_y, source_z)
-            target_z = 0
-            target = (target_x, target_y, target_z)
-
-            source_node = layout.get_node(source)
-
-            if not source_node:
-                return jsonify({"success": False, "error": "Source gate not found."})
-
-            # Find all gates that use this node as an input signal
-            outgoing_tiles = layout.fanouts(source)
-            layout.move_node(source_node, target, [])
-            layout.clear_tile(source)
-            layout.clear_obstructed_coordinate(source)
-            layout.obstruct_coordinate(target)
-
-            # Update signals for dependent nodes
-            for outgoing_tile in outgoing_tiles:
-                # Get the other input signals, if any
-                incoming_tiles = layout.fanins(outgoing_tile)
-                incoming_signals = [layout.make_signal(layout.get_node(inp)) for inp in incoming_tiles if inp != source]
-                layout.move_node(layout.get_node(outgoing_tile), outgoing_tile, incoming_signals)
-
-        return (
-            jsonify(
-                {
-                    "success": True,
-                    "updateGateType": source_gate_type == "fanout",
-                }
-            ),
-            200,
-        )
+        return jsonify({"success": True, "updateGateType": data["source_gate_type"] == "fanout"})
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -1113,8 +543,27 @@ def export_layout():
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
+        unpaired = list(_unpaired_wires(layout))
+        if unpaired:
+            if request.args.get("lower_wires") != "1":
+                return jsonify(
+                    {
+                        "success": False,
+                        "error": "FGL v2 requires a wire below each crossing wire.",
+                        "can_lower_wires": True,
+                    }
+                ), 422
+            layout = layout.clone()
+            for wire, tile in unpaired:
+                layout.move_object(wire, tile)
         return _send_layout_file(layout, write_fgl_layout, "layout.fgl", "application/fgl")
-
+    except ValueError:
+        return jsonify(
+            {
+                "success": False,
+                "error": "FGL v2 requires a complete, physically valid layout. Check the design rules before exporting.",
+            }
+        ), 422
     except Exception:
         return _internal_error_response()
 
@@ -1143,9 +592,13 @@ def export_qca_layout():
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
-        cell_level_layout = apply_qca_one_library(layout)
-        params = write_qca_layout_svg_params()
-        return _send_layout_file(cell_level_layout, write_qca_layout_svg, "layout_qca.svg", "image/svg+xml", params)
+        try:
+            cell_level_layout = apply_qca_one_library(layout)
+        except (ValueError, OverflowError):
+            return jsonify(
+                {"success": False, "error": "QCA ONE cannot map this layout. Check gate types and orientations."}
+            ), 422
+        return _send_layout_file(cell_level_layout, write_qca_layout_svg, "layout_qca.svg", "image/svg+xml")
 
     except Exception:
         return _internal_error_response()
@@ -1160,12 +613,17 @@ def export_sidb_layout():
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
-        hex_layout = hexagonalization(layout)
-        cell_level_layout = apply_bestagon_library(hex_layout)
+        try:
+            cell_level_layout = apply_bestagon_library(hexagonalization(layout))
+        except (ValueError, OverflowError):
+            return jsonify(
+                {
+                    "success": False,
+                    "error": "Bestagon needs a 2DDWave layout with supported gate types and orientations.",
+                }
+            ), 422
 
-        params = write_sidb_layout_svg_params()
-        params.color_background = color_mode.DARK
-        return _send_layout_file(cell_level_layout, write_sidb_layout_svg, "layout_sidb.svg", "image/svg+xml", params)
+        return _send_layout_file(cell_level_layout, write_sidb_layout_svg, "layout_sidb.svg", "image/svg+xml")
 
     except Exception:
         return _internal_error_response()
@@ -1173,14 +631,6 @@ def export_sidb_layout():
 
 @app.route("/design_sidb_layout", methods=["POST"])
 def design_sidb_layout():
-    if not sidb_design.available():
-        return jsonify(
-            {
-                "success": False,
-                "error": "SiDB gate design needs the optional timeout-enabled pyfiction build. See the README for setup.",
-            }
-        ), 503
-
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "Expected JSON gate-design settings."}), 400
@@ -1282,11 +732,14 @@ def import_layout():
         with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
             path = Path(directory) / "layout.fgl"
             file.save(path)
-            layout = read_cartesian_fgl_layout(str(path))
+            try:
+                layout = read_fgl_layout(str(path))
+            except fgl_parsing_error:
+                return jsonify({"success": False, "error": "Select a valid Cartesian FGL layout."}), 400
 
         # Override the current layout with the imported layout
         session_id = session["session_id"]
-        layouts[session_id] = cartesian_obstruction_layout(layout)
+        layouts[session_id] = layout
 
         return jsonify({"success": True})
 
@@ -1320,7 +773,9 @@ def get_bounding_box():
             return jsonify({"success": True, "max_x": 0, "max_y": 0})
 
         # Extract layout data
-        _, max_coord = layout.bounding_box_2d()
+        _, max_coord = layout.bounding_box()
+        if max_coord is None:
+            return jsonify({"success": True, "max_x": 0, "max_y": 0})
         return jsonify({"success": True, "max_x": max_coord.x, "max_y": max_coord.y})
     except Exception:
         return _internal_error_response()
@@ -1352,7 +807,7 @@ def _read_verilog(code):
     with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
         path = Path(directory) / "network.v"
         path.write_text(code, encoding="utf-8")
-        return read_technology_network(str(path))
+        return read_network(str(path))
 
 
 @app.route("/save_verilog_code", methods=["POST"])
@@ -1430,19 +885,15 @@ def apply_orthogonal():
                 }
             )
 
-        for po in network.pos():
-            for fanin in network.fanins(po):
-                if fanin in (0, 1):
-                    return jsonify(
-                        {
-                            "success": False,
-                            "error": f"Network has an unconnected PO: {network.get_output_name(network.po_index(po))}.",
-                        }
-                    )
+        for index, output in enumerate(network.pos()):
+            if network.is_constant(output):
+                return jsonify(
+                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
+                )
 
         layout = orthogonal(network)
 
-        layouts[session_id] = cartesian_obstruction_layout(layout)  # Update the layout in the session
+        layouts[session_id] = layout  # Update the layout in the session
 
         layout_dimensions, gates = get_layout_information(layout)
 
@@ -1480,15 +931,11 @@ def apply_iosdn():
                 }
             )
 
-        for po in network.pos():
-            for fanin in network.fanins(po):
-                if fanin in (0, 1):
-                    return jsonify(
-                        {
-                            "success": False,
-                            "error": f"Network has an unconnected PO: {network.get_output_name(network.po_index(po))}.",
-                        }
-                    )
+        for index, output in enumerate(network.pos()):
+            if network.is_constant(output):
+                return jsonify(
+                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
+                )
 
         return jsonify({"success": False, "error": "Input-ordering SDN not available in pyfiction yet."})
     except Exception:
@@ -1519,51 +966,32 @@ def apply_gold():
         if network.size() > 150:
             return jsonify({"success": False, "error": "Network size exceeds 150 nodes."})
 
-        for po in network.pos():
-            for fanin in network.fanins(po):
-                if fanin in (0, 1):
-                    return jsonify(
-                        {
-                            "success": False,
-                            "error": f"Network has an unconnected PO: {network.get_output_name(network.po_index(po))}.",
-                        }
-                    )
+        for index, output in enumerate(network.pos()):
+            if network.is_constant(output):
+                return jsonify(
+                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
+                )
 
-        # Parameters
         data = request.json
-        params = graph_oriented_layout_design_params()
-        params.return_first = bool(data.get("return_first"))
-
         mode = data.get("mode")
-        if mode == "HIGH_EFFICIENCY":
-            params.mode = gold_effort_mode.HIGH_EFFICIENCY
-        elif mode == "HIGH_EFFORT":
-            params.mode = gold_effort_mode.HIGH_EFFORT
-        elif mode == "HIGHEST_EFFORT":
-            params.mode = gold_effort_mode.HIGHEST_EFFORT
-        else:
+        if mode not in ("HIGH_EFFICIENCY", "HIGH_EFFORT", "HIGHEST_EFFORT"):
             return jsonify({"success": False, "error": f"Unknown mode: {mode}."})
-
-        params.timeout = int(data.get("timeout"))
-        params.num_vertex_expansions = int(data.get("num_vertex_expansions"))
-        params.planar = bool(data.get("planar"))
-        params.enable_multithreading = bool(data.get("enable_multithreading", params.enable_multithreading))
-
         cost = data.get("cost")
-        if cost == "AREA":
-            params.cost = gold_cost_objective.AREA
-        elif cost == "WIRES":
-            params.cost = gold_cost_objective.WIRES
-        elif cost == "CROSSINGS":
-            params.cost = gold_cost_objective.CROSSINGS
-        elif cost == "ACP":
-            params.cost = gold_cost_objective.ACP
-        else:
+        if cost not in ("AREA", "WIRES", "CROSSINGS", "ACP"):
             return jsonify({"success": False, "error": f"Unknown cost objective: {cost}."})
 
-        layout = graph_oriented_layout_design(network, params)
+        layout = graph_oriented_layout_design(
+            network,
+            mode=gold_effort_mode[mode],
+            cost=gold_cost_objective[cost],
+            timeout=int(data["timeout"]),
+            num_vertex_expansions=int(data["num_vertex_expansions"]),
+            planar=bool(data.get("planar")),
+            return_first=bool(data.get("return_first")),
+            enable_multithreading=bool(data.get("enable_multithreading")),
+        )
         if layout:
-            layouts[session_id] = cartesian_obstruction_layout(layout)  # Update the layout in the session
+            layouts[session_id] = layout  # Update the layout in the session
             layout_dimensions, gates = get_layout_information(layout)
 
             return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
@@ -1604,17 +1032,13 @@ def apply_exact():
         if network.size() > 30:
             return jsonify({"success": False, "error": "Network size exceeds 30 nodes."})
 
-        for po in network.pos():
-            for fanin in network.fanins(po):
-                if fanin in (0, 1):
-                    return jsonify(
-                        {
-                            "success": False,
-                            "error": f"Network has an unconnected PO: {network.get_output_name(network.po_index(po))}.",
-                        }
-                    )
+        for index, output in enumerate(network.pos()):
+            if network.is_constant(output):
+                return jsonify(
+                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
+                )
 
-        if exact_params is None or exact_cartesian is None:
+        if exact is None:
             return jsonify(
                 {
                     "success": False,
@@ -1625,8 +1049,6 @@ def apply_exact():
         data = request.json
         if not isinstance(data, dict):
             return jsonify({"success": False, "error": "Exact parameters must be a JSON object."}), 400
-        params = exact_params()
-        params.scheme = "2DDWave"
         # Match the native uint16_t bounds, size_t thread count, and unsigned timeout.
         limits = {
             "upper_bound_x": 65535,
@@ -1634,22 +1056,26 @@ def apply_exact():
             "num_threads": (1 << (8 * struct.calcsize("P"))) - 1,
             "timeout": 4294967295,
         }
-        for name, maximum in limits.items():
-            value = data.get(name, getattr(params, name))
+        # Pass only supplied limits so omitted values use the solver's defaults.
+        options = {name: data[name] for name in limits if name in data}
+        for name, value in options.items():
+            maximum = limits[name]
             if type(value) is not int or not 1 <= value <= maximum:
                 return jsonify({"success": False, "error": f"{name} must be an integer between 1 and {maximum}."}), 400
-            setattr(params, name, value)
-        params.fixed_size = bool(data.get("fixed_size", False))
-        params.crossings = bool(data.get("crossings", True))
-        params.border_io = bool(data.get("border_io", True))
-        params.straight_inverters = bool(data.get("straight_inverters", False))
-        params.desynchronize = bool(data.get("desynchronize", True))
-        params.minimize_wires = bool(data.get("minimize_wires", False))
-        params.minimize_crossings = bool(data.get("minimize_crossings", False))
-        # Now run the exact algorithm
-        layout = exact_cartesian(network, params)
+        layout = exact(
+            network,
+            scheme="2DDWave",
+            fixed_size=bool(data.get("fixed_size", False)),
+            crossings=bool(data.get("crossings", True)),
+            border_io=bool(data.get("border_io", True)),
+            straight_inverters=bool(data.get("straight_inverters", False)),
+            desynchronize=bool(data.get("desynchronize", True)),
+            minimize_wires=bool(data.get("minimize_wires", False)),
+            minimize_crossings=bool(data.get("minimize_crossings", False)),
+            **options,
+        )
         if layout:
-            layouts[session_id] = cartesian_obstruction_layout(layout)
+            layouts[session_id] = layout
             layout_dimensions, gates = get_layout_information(layout)
 
             return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
@@ -1671,7 +1097,6 @@ def apply_optimization():
     try:
         session_id = session["session_id"]
         layout = layouts.get(session_id)
-        params = post_layout_optimization_params()
 
         if not layout:
             return jsonify(
@@ -1681,7 +1106,7 @@ def apply_optimization():
                 }
             )
 
-        warnings, errors, report = check_design_rules_function(layout)
+        _, errors, _ = check_design_rules_function(layout)
         if errors != 0:
             return jsonify(
                 {
@@ -1689,30 +1114,16 @@ def apply_optimization():
                     "error": f"Layout has {errors} errors. Fix them first before optimizing.",
                 }
             )
-        if warnings != 0:
-            for x in range(layout.x() + 1):
-                for y in range(layout.y() + 1):
-                    for z in range(layout.z() + 1):
-                        if not layout.is_empty_tile((x, y, z)) and layout.is_dead(layout.get_node((x, y, z))):
-                            return jsonify(
-                                {
-                                    "success": False,
-                                    "error": f"Layout has a dead node: ({x}, {y}, {z}). Fix it first before optimizing.",
-                                }
-                            )
 
         data = request.json
         max_gate_relocations = data.get("max_gate_relocations")
-        if max_gate_relocations is not None:
-            params.max_gate_relocations = int(max_gate_relocations)
-
-        params.optimize_pos_only = bool(data.get("optimize_pos_only"))
-        params.planar_optimization = bool(data.get("planar_optimization"))
-
-        params.timeout = int(data.get("timeout"))
-
-        post_layout_optimization(layout, params)
-        layouts[session_id] = layout  # Update the layout in the session
+        post_layout_optimization(
+            layout,
+            max_gate_relocations=int(max_gate_relocations) if max_gate_relocations is not None else None,
+            optimize_pos_only=bool(data.get("optimize_pos_only")),
+            planar_optimization=bool(data.get("planar_optimization")),
+            timeout=int(data["timeout"]),
+        )
 
         layout_dimensions, gates = get_layout_information(layout)
 
@@ -1723,88 +1134,75 @@ def apply_optimization():
         return _internal_error_response()
 
 
+def _input_tiles(layout, node):
+    return [layout.get_tile(source) for source in layout.inputs(node) if source is not None]
+
+
 def _crossing_type(layout, x, y):
-    # Connected native/FGL layouts may use either layer order; actual wiring takes precedence.
+    # Connected native/FGL layouts may use either layer order. Actual wiring takes precedence.
     for z in (0, 1):
-        incoming = layout.fanins((x, y, z))
-        outgoing = layout.fanouts((x, y, z))
-        if incoming and outgoing:
-            return "bufc" if incoming[0].x == outgoing[0].x or incoming[0].y == outgoing[0].y else "bufk"
+        wire = layout.find_object((x, y, z))
+        incoming = _input_tiles(layout, wire)
+        sinks = layout.sinks(wire)
+        if incoming and sinks:
+            outgoing = layout.get_tile(sinks[0].object)
+            return "bufc" if incoming[0].x == outgoing.x or incoming[0].y == outgoing.y else "bufk"
 
     # Input-only crossings created here encode intent in their east-facing upper wire.
     for z in (1, 0):
-        incoming = layout.fanins((x, y, z))
+        incoming = _input_tiles(layout, layout.find_object((x, y, z)))
         if incoming:
             straight = incoming[0].x < x if z == 1 else incoming[0].y < y
             return "bufc" if straight else "bufk"
-    # Fully disconnected crossings have no routing intent in native/FGL data. Foreign partial
-    # layouts may also use a different layer convention; their original intent cannot be recovered.
     return "bufk"
 
 
 def get_layout_information(layout):
-    layout_dimensions = {"x": layout.x() + 1, "y": layout.y() + 1}
+    dimensions = {"x": layout.width(), "y": layout.height()}
     gates = []
-
-    tiles = {(tile.x, tile.y) for tile in (*layout.pis(), *layout.gates())}
+    objects = (*layout.pis(), *layout.gates(), *layout.wires(), *layout.pos())
+    tiles = {(tile.x, tile.y) for tile in map(layout.get_tile, objects)}
     for x, y in sorted(tiles):
         z = _gate_layer(layout, x, y)
-        node = layout.get_node((x, y, z))
+        node = layout.find_object((x, y, z))
         name = ""
-        if node:
-            if layout.is_pi(node):
-                gate_type = "pi"
-                try:
-                    name = layout.get_name(layout.make_signal(node))
-                except Exception:
-                    name = ""
-            elif layout.is_po(node):
-                gate_type = "po"
-                try:
-                    name = layout.get_name(layout.make_signal(node))
-                except Exception:
-                    name = ""
-            elif layout.is_wire(node):
-                gate_type = "buf"
-                above_gate = layout.above(layout.get_tile(node))
-                if z == 0 and layout.z() == 1 and not layout.is_empty_tile(above_gate):
-                    gate_type = _crossing_type(layout, x, y)
-                if layout.fanout_size(node) == 2:
-                    gate_type = "fanout"
-            elif layout.is_inv(node):
-                gate_type = "inv"
-            elif layout.is_and(node):
-                gate_type = "and"
-            elif layout.is_nand(node):
-                gate_type = "nand"
-            elif layout.is_or(node):
-                gate_type = "or"
-            elif layout.is_nor(node):
-                gate_type = "nor"
-            elif layout.is_xor(node):
-                gate_type = "xor"
-            elif layout.is_xnor(node):
-                gate_type = "xnor"
+        inputs = _input_tiles(layout, node)
+        if layout.is_pi(node) or layout.is_po(node):
+            gate_type = "pi" if layout.is_pi(node) else "po"
+            name = layout.get_name(node)
+        elif layout.is_wire(node):
+            if z == 0 and layout.layers() > 1 and not layout.is_empty_tile((x, y, 1)):
+                gate_type = _crossing_type(layout, x, y)
+                inputs.extend(_input_tiles(layout, layout.find_object((x, y, 1))))
             else:
-                raise Exception("Unsupported gate type")
+                gate_type = "fanout" if layout.fanout_size(node) == 2 else "buf"
+        elif layout.is_inv(node):
+            gate_type = "inv"
+        elif layout.is_and(node):
+            gate_type = "and"
+        elif layout.is_nand(node):
+            gate_type = "nand"
+        elif layout.is_or(node):
+            gate_type = "or"
+        elif layout.is_nor(node):
+            gate_type = "nor"
+        elif layout.is_xor(node):
+            gate_type = "xor"
+        elif layout.is_xnor(node):
+            gate_type = "xnor"
+        else:
+            raise ValueError("Unsupported gate type")
 
-            gate_info = {
+        gates.append(
+            {
                 "x": x,
                 "y": y,
                 "type": gate_type,
-                "connections": [],
+                "connections": [{"sourceX": tile.x, "sourceY": tile.y} for tile in inputs],
                 "name": name,
             }
-            # Get fanins (source nodes)
-            fanins = layout.fanins((x, y, z))
-            for fin in fanins:
-                gate_info["connections"].append({"sourceX": fin.x, "sourceY": fin.y})
-            if gate_type in ("bufc", "bufk"):
-                fanins = layout.fanins((x, y, 1))
-                for fin in fanins:
-                    gate_info["connections"].append({"sourceX": fin.x, "sourceY": fin.y})
-            gates.append(gate_info)
-    return layout_dimensions, gates
+        )
+    return dimensions, gates
 
 
 def start_server(host: str = "127.0.0.1", port: int = 5001, open_browser: bool = True) -> None:

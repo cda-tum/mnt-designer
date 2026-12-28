@@ -5,7 +5,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-import mnt.pyfiction as fiction
+from mnt.pyfiction.layouts import cartesian_gate_layout
+from mnt.pyfiction.layouts.io import read_fgl_layout, write_fgl_layout
+from mnt.pyfiction.physical_design import hexagonalization
+from mnt.pyfiction.sidb.generators import (
+    design_sidb_gates_mode,
+    on_the_fly_sidb_circuit_design,
+    sidb_complex_gate_design_policy,
+)
+from mnt.pyfiction.sidb.io import color_mode, write_sidb_layout_svg, write_sqd_layout
+from mnt.pyfiction.verification import gate_level_drvs
 
 MODES = ("QUICKCELL", "AUTOMATIC_EXHAUSTIVE_GATE_DESIGNER", "RANDOM")
 TIMEOUT_SECONDS = 60
@@ -17,25 +26,18 @@ class InvalidLayoutError(ValueError):
     """The layout cannot safely be converted to an SiDB circuit."""
 
 
-def _validate_layout(layout: fiction.cartesian_gate_layout) -> None:
+def _validate_layout(layout: cartesian_gate_layout) -> None:
     if not layout.is_clocking_scheme("2DDWAVE"):
         raise InvalidLayoutError("SiDB gate design requires a 2DDWave-clocked layout.")
-    _, errors = fiction.gate_level_drvs(layout, print_report=False)
+    _, errors = gate_level_drvs(layout, print_report=False)
     if errors:
         raise InvalidLayoutError(
             "The layout has design-rule errors. Check and repair the layout before designing SiDB gates."
         )
 
 
-def available() -> bool:
-    """Whether pyfiction provides circuit design with a native timeout."""
-    return hasattr(fiction, "on_the_fly_sidb_circuit_design") and hasattr(
-        getattr(fiction, "on_the_fly_sidb_circuit_design_params", None), "timeout"
-    )
-
-
 def write_layout(
-    layout: fiction.cartesian_gate_layout,
+    layout: cartesian_gate_layout,
     filename: str,
     count: int,
     mode: str,
@@ -50,7 +52,7 @@ def write_layout(
     # Native validation and writing release the GIL; validate the same isolated snapshot that is written.
     snapshot = layout.clone()
     _validate_layout(snapshot)
-    fiction.write_fgl_layout(snapshot, str(source))
+    write_fgl_layout(snapshot, str(source))
     subprocess.run(
         [
             sys.executable,
@@ -89,42 +91,35 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.timeout <= MAX_TIMEOUT_MS:
         parser.error(f"timeout must be between 1 and {MAX_TIMEOUT_MS} milliseconds")
-    layout = fiction.read_cartesian_fgl_layout(args.source)
+    layout = read_fgl_layout(args.source)
     try:
         _validate_layout(layout)
     except InvalidLayoutError as error:
         print(error, file=sys.stderr)
         return 3
     try:
-        hex_layout = fiction.hexagonalization(layout)
-        params = fiction.on_the_fly_sidb_circuit_design_params()
-        # One native deadline covers all gates and their nested simulations.
-        params.timeout = args.timeout
-        library_params = params.sidb_on_the_fly_gate_library_parameters
-        gate_params = library_params.design_gate_params
-        gate_params.number_of_canvas_sidbs = args.count
-        gate_params.design_mode = getattr(fiction.design_sidb_gates_mode, args.mode)
-        gate_params.maximal_random_design_attempts = 10_000
-        physical = gate_params.operational_params.simulation_parameters
-        for name in ("epsilon_r", "lambda_tf", "mu_minus", "base"):
-            value = getattr(args, name)
-            if value != getattr(physical, name):
-                # Predefined crossings are not rechecked under changed physical conditions.
-                library_params.using_predefined_crossing_and_double_wire_if_possible = (
-                    fiction.sidb_complex_gate_design_policy.DESIGN_ON_THE_FLY
-                )
-            setattr(physical, name, value)
-        circuit = fiction.on_the_fly_sidb_circuit_design(hex_layout, params)
+        physical = {name: getattr(args, name) for name in ("epsilon_r", "lambda_tf", "mu_minus", "base")}
+        # Predefined crossings are not rechecked under changed physical conditions.
+        policy = sidb_complex_gate_design_policy.USING_PREDEFINED
+        if any(value != parser.get_default(name) for name, value in physical.items()):
+            policy = sidb_complex_gate_design_policy.DESIGN_ON_THE_FLY
+        circuit = on_the_fly_sidb_circuit_design(
+            hexagonalization(layout),
+            timeout=args.timeout,
+            design_mode=design_sidb_gates_mode[args.mode],
+            number_of_canvas_sidbs=args.count,
+            maximal_random_design_attempts=10_000,
+            using_predefined_crossing_and_double_wire_if_possible=policy,
+            **physical,
+        )
     except TimeoutError:
         return 4
     except (RuntimeError, ValueError):
         return 2
     if Path(args.output).suffix == ".sqd":
-        fiction.write_sqd_layout(circuit, args.output)
+        write_sqd_layout(circuit, args.output)
     else:
-        svg_params = fiction.write_sidb_layout_svg_params()
-        svg_params.color_background = fiction.color_mode.DARK
-        fiction.write_sidb_layout_svg(circuit, args.output, svg_params)
+        write_sidb_layout_svg(circuit, args.output, color_background=color_mode.DARK)
     return 0
 
 

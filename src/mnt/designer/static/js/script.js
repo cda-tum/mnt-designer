@@ -2214,6 +2214,12 @@ endmodule
       const response = await fetch(route, options);
       if (response.headers.get("content-type")?.includes("application/json")) {
         const result = await response.json();
+        if (route === "/export_layout" && result.can_lower_wires) {
+          if (confirm("FGL v2 does not support upper wires above empty tiles. Move these wires down in the exported copy only?")) {
+            return downloadLayout("/export_layout?lower_wires=1", filename);
+          }
+          throw new Error("FGL export cancelled. The layout is unchanged.");
+        }
         throw new Error(result.error || "The layout could not be exported.");
       }
       if (!response.ok) throw new Error(`Export failed (HTTP ${response.status}).`);
