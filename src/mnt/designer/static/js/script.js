@@ -17,6 +17,9 @@ $(document).ready(() => {
   let selectedSourceNode2 = null;
   let editingLayout = false;
   let cy = null;
+  let layoutRevision = 0;
+  let ruleResults = null;
+  let currentRule = 0;
   let valid_verilog = false;
   let layoutDimensions = { x: 0, y: 0 };
   const tileColors = {
@@ -87,8 +90,13 @@ $(document).ready(() => {
     });
   }
 
+  function invalidateEquivalence() {
+    $("#equivalence-area").addClass("d-none");
+  }
+
   function editorChanged() {
     if (replacingEditorCode) return;
+    invalidateEquivalence();
     editorRevision += 1;
     valid_verilog = false;
     setEditorStatus("Unsaved changes", "modified");
@@ -98,6 +106,7 @@ $(document).ready(() => {
   editor.session.on("change", editorChanged);
 
   function replaceEditorCode(code, saved = false) {
+    invalidateEquivalence();
     clearTimeout(editorSaveTimer);
     pendingVerilogSave = false;
     replacingEditorCode = true;
@@ -164,7 +173,6 @@ endmodule
             "background-fit": "contain",
             "background-width": "100%",
             "background-height": "100%",
-            "background-position": "bottom right",
             "background-repeat": "no-repeat",
             "background-clip": "none",
           },
@@ -178,6 +186,18 @@ endmodule
             "target-arrow-shape": "triangle",
             "curve-style": "bezier",
           },
+        },
+        {
+          selector: "node.rule-warning",
+          style: { "border-color": "#bd7200", "border-style": "dashed", "border-width": 4 },
+        },
+        {
+          selector: "node.rule-error",
+          style: { "border-color": "#d82f29", "border-style": "solid", "border-width": 4 },
+        },
+        {
+          selector: "node.rule-current",
+          style: { "outline-color": "#182744", "outline-width": 2, "outline-offset": 2 },
         },
         {
           selector: ".highlighted",
@@ -205,8 +225,11 @@ endmodule
     cy.on("tapstart", () => document.getElementById("cy").focus({ preventScroll: true }));
 
     let statusFrame;
-    cy.on("add remove data", "node", () => {
+    cy.on("add remove data", () => {
+      layoutRevision += 1;
+      if (ruleResults) clearRules();
       if (statusFrame) return;
+      invalidateEquivalence();
       statusFrame = requestAnimationFrame(() => {
         statusFrame = null;
         updateLayoutStatus();
@@ -218,6 +241,11 @@ endmodule
       if (editingLayout) return;
       const node = evt.target;
       if (!selectedGateType) {
+        const index = ruleResults?.findIndex((item) => item.node.id() === node.id());
+        if (index >= 0) {
+          focusRule(index);
+          return;
+        }
         updateMessageArea("Please select a gate or action first.", "warning");
         return;
       }
@@ -260,7 +288,8 @@ endmodule
   const resizeObserver = new ResizeObserver((entries) => {
     if (entries.some((entry) => entry.target.id === "cy")) {
       cy.resize();
-      if (cy.nodes().length) cy.fit(cy.elements(), 32);
+      if (ruleResults?.length) focusRule(currentRule);
+      else if (cy.nodes().length) cy.fit(cy.elements(), 32);
     }
     editor.resize();
   });
@@ -280,6 +309,7 @@ endmodule
   loadEditor();
 
   function updateLayout(layoutDimensions, gates) {
+    cancelPlacement(false);
     // Apply styles once, after all gates and connections are in place.
     cy.batch(() => {
       cy.elements().remove();
@@ -371,104 +401,124 @@ endmodule
     cy.fit(cy.elements(), 32); // Reset zoom to fit the entire layout in view
   });
 
-  // Ortho Button Click Handler
-  $("#ortho-button").on("click", function () {
-    // Disable the button to prevent multiple clicks
-    $("#ortho-button").prop("disabled", true);
-    updateMessageArea("Applying ortho...", "info");
+  // The POST owns the job. Poll only its latest native update, and only while it runs.
+  function beginProgress(label, modal) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("");
+    const start = performance.now();
+    const controller = new AbortController();
+    const panel = document.getElementById("progress-template").content.firstElementChild.cloneNode(true);
+    const bar = panel.querySelector("progress");
+    panel.querySelector("strong").textContent = label;
+    bar.setAttribute("aria-label", label);
+    panel.hidden = true;
 
-    if (!valid_verilog) {
-      $("#ortho-button").prop("disabled", false);
-      updateMessageArea("Verilog not valid", "danger");
+    // Closing a dialog leaves its operation running above the workspace.
+    const showInWorkspace = () => document.getElementById("running-tasks").prepend(panel);
+    const showInDialog = () => modal.querySelector(".modal-footer").prepend(panel);
+    if (modal) {
+      showInDialog();
+      // The submit button is disabled for this request. Keep Escape inside the dialog.
+      modal.focus({ preventScroll: true });
+      modal.addEventListener("hide.bs.modal", showInWorkspace, { signal: controller.signal });
+      modal.addEventListener("show.bs.modal", showInDialog, { signal: controller.signal });
+    } else {
+      showInWorkspace();
+    }
+
+    async function poll() {
+      if (controller.signal.aborted) return;
+      panel.hidden = false;
+      panel.querySelector("time").textContent = `${Math.floor((performance.now() - start) / 1000)} s`;
+      try {
+        const response = await fetch(`/progress/${id}`, { signal: controller.signal });
+        if (response.ok) {
+          const { task, completed, total } = await response.json();
+          if (task) {
+            const count = total ? `${completed.toLocaleString()} / ${total.toLocaleString()}` : completed.toLocaleString();
+            panel.querySelector("span").textContent = `${count} ${task}`;
+            if (total) {
+              bar.max = total;
+              bar.value = completed;
+            } else {
+              bar.removeAttribute("value");
+            }
+          }
+        }
+      } catch {
+        // A missed update or an aborted poll has no bearing on the POST result.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 350);
+    }
+
+    let timer = setTimeout(poll, 200);
+    return {
+      id,
+      stop() {
+        clearTimeout(timer);
+        controller.abort();
+        panel.remove();
+      },
+    };
+  }
+
+  function runLayout(algorithm, label, params = {}) {
+    if (editingLayout) {
+      updateMessageArea("Finish the current tile edit first.", "warning");
+      return;
+    }
+    if (algorithm !== "wiring_reduction" && algorithm !== "optimization" && !valid_verilog) {
+      updateMessageArea("Save valid Verilog before creating a layout.", "danger");
       return;
     }
 
+    const modal = document.getElementById(algorithm + "Modal");
+    const progress = beginProgress(label, modal);
+    $(".workflow-panel, .workspace-grid").prop("inert", true);
+    $("#apply-" + algorithm).prop("disabled", true);
     $.ajax({
-      url: "/apply_orthogonal",
+      url: "/apply_" + algorithm,
       type: "POST",
+      headers: { "X-Progress-ID": progress.id },
       contentType: "application/json",
-      data: JSON.stringify({}),
-      success: (data) => {
-        $("#ortho-button").prop("disabled", false); // Re-enable button
-        if (data.success) {
-          // Update the layout with the new data
-          updateLayout(data.layoutDimensions, data.gates);
-          updateMessageArea(
-            "Created layout with ortho successfully.",
-            "success",
-          );
-        } else {
-          updateMessageArea(
-            "Failed to create layout using ortho: " + data.error,
-            "danger",
-          );
+      data: JSON.stringify(params),
+      success(data) {
+        if (!data.success) {
+          updateMessageArea(data.error, "danger");
+          return;
         }
+        if (data.changed !== false) updateLayout(data.layoutDimensions, data.gates);
+        let message = `${label} finished.`;
+        if (algorithm === "wiring_reduction") {
+          message = data.changed
+            ? `Reduced wire tiles from ${data.wiresBefore} to ${data.wiresAfter}.`
+            : `No shorter routing found. Kept all ${data.wiresBefore} wire tiles.`;
+        } else if (algorithm === "plane") {
+          message = "PLANE created a crossing-free layout.";
+          if (data.duplicateInputs) {
+            message += ` It added ${data.duplicateInputs} input ${data.duplicateInputs === 1 ? "copy" : "copies"}. Pins marked #P2 or higher repeat the original signal.`;
+          }
+        }
+        updateMessageArea(message, "success");
+        if (modal) $(modal).modal("hide");
       },
-      error: (jqXHR, textStatus, errorThrown) => {
-        $("#ortho-button").prop("disabled", false); // Re-enable button
-        updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
-          "danger",
-        );
+      error(xhr, _status, error) {
+        updateMessageArea(xhr.responseJSON?.error || `${label} failed: ${error}`, "danger");
+      },
+      complete() {
+        progress.stop();
+        $(".workflow-panel, .workspace-grid").prop("inert", false);
+        $("#apply-" + algorithm).prop("disabled", false);
       },
     });
-  });
+  }
 
-  // Ortho Button Click Handler
-  $("#iosdn-button").on("click", function () {
-    // Disable the button to prevent multiple clicks
-    $("#iosdn-button").prop("disabled", true);
-    updateMessageArea("Applying input-ordering SDN...", "info");
-
-    if (!valid_verilog) {
-      $("#iosdn-button").prop("disabled", false);
-      updateMessageArea("Verilog not valid", "danger");
-      return;
-    }
-
-    $.ajax({
-      url: "/apply_iosdn",
-      type: "POST",
-      contentType: "application/json",
-      data: JSON.stringify({}),
-      success: (data) => {
-        $("#iosdn-button").prop("disabled", false); // Re-enable button
-        if (data.success) {
-          // Update the layout with the new data
-          updateLayout(data.layoutDimensions, data.gates);
-          updateMessageArea(
-            "Created layout with input-ordering SDN successfully.",
-            "success",
-          );
-        } else {
-          updateMessageArea(
-            "Failed to create layout using input-ordering SDN: " + data.error,
-            "danger",
-          );
-        }
-      },
-      error: (jqXHR, textStatus, errorThrown) => {
-        $("#iosdn-button").prop("disabled", false); // Re-enable button
-        updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
-          "danger",
-        );
-      },
-    });
-  });
+  $("#ortho-button").on("click", () => runLayout("orthogonal", "Orthogonal"));
+  $("#plane-button").on("click", () => runLayout("plane", "PLANE"));
+  $("#wiring-button").on("click", () => runLayout("wiring_reduction", "Wire reduction"));
 
   // Gold Button Click Event (opens modal automatically due to data-bs-toggle)
   $("#apply-gold").on("click", function () {
     if (!document.getElementById("gold-params-form").reportValidity()) return;
-    // Disable the apply button to prevent multiple clicks
-    $("#apply-gold").prop("disabled", true);
-    updateMessageArea("Applying gold...", "info");
-
-    if (!valid_verilog) {
-      $("#apply-gold").prop("disabled", false);
-      updateMessageArea("Verilog not valid", "danger");
-      return;
-    }
 
     // Collect the parameter values from the modal form
     // Return Layout Option
@@ -505,48 +555,12 @@ endmodule
       enable_multithreading: enable_multithreading,
     };
 
-    // Send the parameters with the AJAX request
-    $.ajax({
-      url: "/apply_gold", // Backend route for the Gold algorithm
-      type: "POST",
-      contentType: "application/json",
-      data: JSON.stringify(requestData), // Send the parameters as JSON
-      success: function (data) {
-        $("#apply-gold").prop("disabled", false);
-        if (data.success) {
-          // Update the layout with the new data after the Gold algorithm is applied
-          updateLayout(data.layoutDimensions, data.gates);
-          updateMessageArea("gold algorithm applied successfully.", "success");
-          $("#goldModal").modal("hide"); // Close the modal
-        } else {
-          updateMessageArea(
-            "Failed to create layout using gold: " + data.error,
-            "danger",
-          );
-        }
-      },
-      error: function (jqXHR, textStatus, errorThrown) {
-        $("#apply-gold").prop("disabled", false);
-        updateMessageArea(
-          "Error applying gold algorithm: " + (jqXHR.responseJSON?.error || errorThrown),
-          "danger",
-        );
-      },
-    });
+    runLayout("gold", "GOLD", requestData);
   });
 
   // Exact Algorithm Apply Button Click Event
   $("#apply-exact").on("click", function () {
     if (!document.getElementById("exact-params-form").reportValidity()) return;
-    // Disable the apply button to prevent multiple clicks
-    $("#apply-exact").prop("disabled", true);
-    updateMessageArea("Applying exact algorithm...", "info");
-
-    if (!valid_verilog) {
-      $("#apply-exact").prop("disabled", false);
-      updateMessageArea("Verilog not valid", "danger");
-      return;
-    }
 
     // Collect the parameter values from the modal form
     // Upper Bound X
@@ -604,34 +618,7 @@ endmodule
       timeout: timeout,
     };
 
-    // Send the parameters with the AJAX request
-    $.ajax({
-      url: "/apply_exact", // Backend route for the exact algorithm
-      type: "POST",
-      contentType: "application/json",
-      data: JSON.stringify(requestData), // Send the parameters as JSON
-      success: function (data) {
-        $("#apply-exact").prop("disabled", false);
-        if (data.success) {
-          // Update the layout with the new data after the exact algorithm is applied
-          updateLayout(data.layoutDimensions, data.gates);
-          updateMessageArea("Exact algorithm applied successfully.", "success");
-          $("#exactModal").modal("hide"); // Close the modal
-        } else {
-          updateMessageArea(
-            "Failed to create layout using exact algorithm: " + data.error,
-            "danger",
-          );
-        }
-      },
-      error: function (jqXHR, textStatus, errorThrown) {
-        $("#apply-exact").prop("disabled", false);
-        updateMessageArea(
-          "Error applying exact algorithm: " + (jqXHR.responseJSON?.error || errorThrown),
-          "danger",
-        );
-      },
-    });
+    runLayout("exact", "Exact", requestData);
   });
 
   function toggleCustomRelocations() {
@@ -654,8 +641,6 @@ endmodule
   // Event listener for the "Optimize" button
   $("#apply-optimization").on("click", function () {
     if (!document.getElementById("optimization-params-form").reportValidity()) return;
-    // Disable the apply button to prevent multiple clicks
-    $("#apply-optimization").prop("disabled", true).text("Applying...");
 
     // Collect parameters
     let maxGateRelocations = $(
@@ -685,31 +670,7 @@ endmodule
       timeout: timeout,
     };
 
-    // Send the parameters with the AJAX request
-    $.ajax({
-      url: "/apply_optimization", // Backend route for the optimization algorithm
-      type: "POST",
-      contentType: "application/json",
-      data: JSON.stringify(requestData), // Send the parameters as JSON
-      success: function (data) {
-        $("#apply-optimization").prop("disabled", false).text("Optimize");
-        if (data.success) {
-          // Update the layout with the new data after the optimization algorithm is applied
-          updateLayout(data.layoutDimensions, data.gates);
-          updateMessageArea("Layout was optimized successfully.", "success");
-          $("#optimizationModal").modal("hide"); // Close the modal
-        } else {
-          updateMessageArea(
-            "Failed to optimize layout: " + data.error,
-            "danger",
-          );
-        }
-      },
-      error: function (jqXHR, textStatus, errorThrown) {
-        $("#apply-optimization").prop("disabled", false).text("Optimize");
-        updateMessageArea("Error optimizing layout: " + (jqXHR.responseJSON?.error || errorThrown), "danger");
-      },
-    });
+    runLayout("optimization", "Optimization", requestData);
   });
 
   // Trigger file input when the import verilog button is clicked
@@ -2020,41 +1981,64 @@ endmodule
     });
   }
 
-  // Check Design Rules
+  function clearRules() {
+    ruleResults = null;
+    cy.nodes(".rule-error, .rule-warning").removeClass("rule-error rule-warning rule-current");
+    $("#rule-navigator").prop("hidden", true);
+    $("#violations-area").addClass("d-none");
+  }
+
+  function focusRule(index) {
+    ruleResults[currentRule]?.node.removeClass("rule-current");
+    currentRule = (index + ruleResults.length) % ruleResults.length;
+    const { node, severity, x, y, z, message } = ruleResults[currentRule];
+    node.addClass("rule-current");
+    $("#rule-navigator").attr("data-severity", severity).prop("hidden", false);
+    $("#rule-location").text(`${severity === "error" ? "Error" : "Warning"} at (${x}, ${y}) · Layer ${z}`);
+    $("#rule-description").text(message);
+    $("#rule-position").text(`${currentRule + 1} / ${ruleResults.length}`);
+    $("#previous-rule, #next-rule").prop("disabled", ruleResults.length < 2);
+    cy.zoom(Math.max(cy.zoom(), 1.25));
+    cy.center(node);
+  }
+
+  function displayViolations({ errors, warnings, report, violations }) {
+    clearRules();
+    const status = errors ? "danger" : warnings ? "warning" : "success";
+    const area = $("#violations-area");
+    area.removeClass("d-none alert-danger alert-warning alert-success").addClass(`alert-${status}`);
+    area.find("h5").text(errors || warnings ? "Design rule report" : "All design rules passed");
+    $("#violations-list").text(report);
+    ruleResults = violations
+      .map((item) => ({ ...item, node: cy.getElementById(`node-${item.x}-${item.y}`) }))
+      .filter((item) => item.node.length);
+    cy.batch(() => {
+      for (const { node, severity } of ruleResults) node.addClass(`rule-${severity}`);
+    });
+    if (ruleResults.length) focusRule(0);
+  }
+
+  $("#previous-rule").on("click", () => focusRule(currentRule - 1));
+  $("#next-rule").on("click", () => focusRule(currentRule + 1));
+  $(".close-violations").on("click", clearRules);
   $("#check-rules-button").on("click", function () {
+    const revision = layoutRevision;
     $.ajax({
       url: "/check_design_rules",
       type: "POST",
-      contentType: "application/json",
-      data: JSON.stringify({}),
-      success: (data) => {
-        if (data.success) {
-          displayViolations(data.errors, data.warnings, data.report);
-        } else {
-          updateMessageArea(
-            "Failed to check design rules: " + data.error,
-            "danger",
-          );
-        }
+      success(data) {
+        if (revision !== layoutRevision) return;
+        if (data.success) displayViolations(data);
+        else updateMessageArea(data.error, "danger");
       },
-      error: (jqXHR, textStatus, errorThrown) => {
-        updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
-          "danger",
-        );
+      error(xhr, _status, error) {
+        updateMessageArea(xhr.responseJSON?.error || error, "danger");
       },
-    });
-  });
-
-  // Handle close button click for violations-area
-  $("#violations-area .close-violations").on("click", function () {
-    $("#violations-area").fadeOut(300, function () {
-      $(this).removeClass("show").addClass("d-none");
     });
   });
 
   // Function to display equivalence results
-  function displayEquivalence(equivalence, counter_example) {
+  function displayEquivalence({ equivalence, counter_example, tiedInputs }) {
     const equivalenceArea = $("#equivalence-area");
 
     // Clear any existing content except the heading
@@ -2065,21 +2049,25 @@ endmodule
         .removeClass("alert-warning alert-danger alert-info")
         .addClass("alert-success");
       equivalenceArea.find("h5").text("Network and Layout are equivalent.");
-      equivalenceArea.append(
-        `<p>Equivalence Type: <strong>${equivalence}</strong></p>`,
-      );
+      equivalenceArea.append($("<p>").text(equivalence === "STRONG"
+        ? "Strong equivalence. Logic and throughput match."
+        : "Weak equivalence. Logic matches, but throughput differs."));
     } else {
       equivalenceArea
         .removeClass("alert-success alert-info alert-warning alert-danger")
         .addClass("alert-warning");
       equivalenceArea.find("h5").text("Network and Layout are not equivalent.");
       if (counter_example && counter_example.length !== 0) {
-        equivalenceArea.append(`<p>Counter Example: ${counter_example}</p>`);
+        equivalenceArea.append($("<p>").text(`Counterexample: ${counter_example}`));
       } else {
         equivalenceArea.append(
-          `<p>No counter example provided. (Network or Layout has DRVs)</p>`,
+          `<p>No counterexample available. Check the input and output pins and run Design rules.</p>`,
         );
       }
+    }
+
+    if (tiedInputs) {
+      equivalenceArea.append($("<p>").text("PLANE input copies are tied to the same signal as their original pin."));
     }
 
     // Show the equivalence area with fade-in effect
@@ -2088,103 +2076,23 @@ endmodule
     });
   }
 
-  // Function to display design rule violations
-  function displayViolations(errors, warnings, report) {
-    const violationsArea = $("#violations-area");
-    const violationsList = $("#violations-list");
-
-    // Clear any existing content
-    violationsList.empty();
-
-    // Initialize flags to check presence
-    const hasErrors = errors > 0;
-    const hasWarnings = warnings > 0;
-
-    // Determine the appropriate alert class and heading
-    if (hasErrors && hasWarnings) {
-      // Both Errors and Warnings
-      violationsArea
-        .removeClass("alert-success alert-warning")
-        .addClass("alert-danger");
-      violationsArea.find("h5").text("Design Rule Errors and Warnings:");
-
-      // Append Errors with Label
-      violationsList.append(`
-      <li>
-        <i class="fas fa-exclamation-circle text-danger me-2" aria-hidden="true"></i>
-        <strong>Errors:</strong> ${errors}
-      </li>
-    `);
-
-      // Append Warnings with Label
-      violationsList.append(`
-      <li>
-        <i class="fas fa-exclamation-triangle text-warning me-2" aria-hidden="true"></i>
-        <strong>Warnings:</strong> ${warnings}
-      </li>
-    `);
-    } else if (hasErrors) {
-      // Only Errors
-      violationsArea
-        .removeClass("alert-success alert-warning")
-        .addClass("alert-danger");
-      violationsArea.find("h5").text("Design Rule Errors:");
-
-      // Append Errors with Label
-      violationsList.append(`
-      <li>
-        <i class="fas fa-exclamation-circle text-danger me-2" aria-hidden="true"></i>
-        <strong>Errors:</strong> ${errors}
-      </li>
-    `);
-    } else if (hasWarnings) {
-      // Only Warnings
-      violationsArea
-        .removeClass("alert-success alert-danger")
-        .addClass("alert-warning");
-      violationsArea.find("h5").text("Design Rule Warnings:");
-
-      // Append Warnings with Label
-      violationsList.append(`
-      <li>
-        <i class="fas fa-exclamation-triangle text-warning me-2" aria-hidden="true"></i>
-        <strong>Warnings:</strong> ${warnings}
-      </li>
-    `);
-    } else {
-      // No Violations
-      violationsArea
-        .removeClass("alert-warning alert-danger")
-        .addClass("alert-success");
-      violationsArea.find("h5").text("No Design Rule Violations Found.");
-
-      // Append Success Message
-      violationsList.append(`
-      <li>
-        <i class="fas fa-check-circle text-success me-2" aria-hidden="true"></i>
-        All design rules are satisfied.
-      </li>
-    `);
-    }
-
-    violationsList.append(`<pre>${report}</pre>`);
-
-    // Show the Violations Area
-    violationsArea.stop(true, true).removeClass("d-none").fadeIn(100, function () {
-      $(this).addClass("show");
-    });
-  }
-
   // Check Equivalence
   $("#check-equivalence-button").on("click", function () {
+    if (!valid_verilog) {
+      updateMessageArea("Save valid Verilog before checking equivalence.", "danger");
+      return;
+    }
+    const layout = layoutRevision;
+    const editor = editorRevision;
     $.ajax({
       url: "/check_equivalence",
       type: "POST",
       contentType: "application/json",
       data: JSON.stringify({}),
       success: (data) => {
+        if (layout !== layoutRevision || editor !== editorRevision) return;
         if (data.success) {
-          displayEquivalence(data.equivalence, data.counter_example);
+          displayEquivalence(data);
         } else {
           updateMessageArea(
             "Failed to check equivalence: " + data.error,
@@ -2276,21 +2184,21 @@ endmodule
     const controls = this.querySelectorAll("input, select");
     button.disabled = true;
     controls.forEach((control) => { control.disabled = true; });
-    $("#sidb-design-running").removeClass("d-none");
-    updateMessageArea(`Designing SiDB gates for your layout snapshot. Search budget: ${params.timeout / 1000} s.`, "info");
+    const progress = beginProgress("SiDB gate design", document.getElementById("sidbGateDesignModal"));
+    $("#sidbGateDesignModal .modal-status").addClass("d-none");
     try {
       await downloadLayout("/design_sidb_layout", filename, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken, "X-Progress-ID": progress.id },
         body: JSON.stringify(params),
       });
-      updateMessageArea(`Download started: ${filename}. Your current layout was not replaced.`, "success");
+      updateMessageArea(`Downloading ${filename}. The layout on the canvas is unchanged.`, "success");
     } catch (error) {
       updateMessageArea("Could not design SiDB gates: " + error.message, "danger");
     } finally {
       button.disabled = false;
       controls.forEach((control) => { control.disabled = false; });
-      $("#sidb-design-running").addClass("d-none");
+      progress.stop();
     }
   });
 

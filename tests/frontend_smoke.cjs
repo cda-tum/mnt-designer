@@ -46,7 +46,7 @@ function createEditor() {
   const dollar = (selector) => ({
     on(event, callback) { handlers[selector + ":" + event] = callback; return this; },
     text(value) { statuses[selector] = value; return this; },
-    attr() { return this; }, prop() { return this; },
+    attr() { return this; }, prop() { return this; }, addClass() { return this; },
   });
   dollar.ajax = (options) => pending.push(options);
   const context = {
@@ -156,15 +156,18 @@ for (const [name, start, end] of [
     val() { return values[selector] ?? ""; },
   });
   dollar.ajax = (options) => { request = options; };
-  vm.runInNewContext(source.slice(source.indexOf(start), source.indexOf(end)), {
-    $: dollar, valid_verilog: true, updateMessageArea() {},
-    document: { getElementById(id) { assert.equal(id, `${name}-params-form`); return { reportValidity: () => formValid }; } },
+  const runLayout = source.slice(source.indexOf("  function runLayout("), source.indexOf('  $("#ortho-button").on'));
+  vm.runInNewContext(runLayout + source.slice(source.indexOf(start), source.indexOf(end)), {
+    $: dollar, valid_verilog: true, editingLayout: false, updateMessageArea() {},
+    beginProgress() { return { id: "run-id" }; },
+    document: { getElementById(id) { if (id === `${name}Modal`) return null; assert.equal(id, `${name}-params-form`); return { reportValidity: () => formValid }; } },
   });
   callback();
   assert.equal(request, undefined, `${name} must not submit an invalid form`);
   formValid = true;
   callback();
   assert.equal(request.url, `/apply_${name}`);
+  assert.equal(request.headers["X-Progress-ID"], "run-id");
   if (name === "exact") {
     const params = JSON.parse(request.data);
     assert.equal(params.upper_bound_x, 1000, "only optional blank bounds use the default");
@@ -181,7 +184,7 @@ console.log("PASS: algorithm forms validate before submitting and preserve optio
     return { removeClass() { return this; }, addClass() { return this; }, text(value) { message = value; }, on() {} };
   };
   dollar.ajax = (options) => { errorHandler = options.error; };
-  const feedback = { $: dollar };
+  const feedback = { $: dollar, valid_verilog: true, editorRevision: 0, layoutRevision: 0 };
   vm.createContext(feedback);
   vm.runInContext(source.slice(source.indexOf("  // Message area update function"), source.indexOf("  // Handle layout creation")), feedback);
   vm.runInContext('updateMessageArea("Visible failure", "danger")', feedback);
@@ -267,17 +270,20 @@ context.subject.replaceEditorCode("unsaved circuit");
   let submit, validatePositive, formValid = false, running = false, finishRequest, feedback;
   const form = { reportValidity: () => formValid, querySelectorAll: () => controls };
   const gateDesign = {
+    beginProgress() {
+      running = true;
+      return { id: "run-id", stop() { running = false; } };
+    },
     csrfToken: "session-token",
     $: (selector) => ({
       on(_event, callback) {
         if (selector === "#sidb-gate-design-form") submit = callback;
         if (selector === "#sidb-epsilon-r, #sidb-lambda-tf") validatePositive = callback;
       },
-      val: () => values[selector],
-      removeClass() { running = true; }, addClass() { running = false; },
+      val: () => values[selector], addClass() {},
     }),
     document: {
-      getElementById(id) { assert.equal(id, "run-sidb-gate-design"); return button; },
+      getElementById(id) { if (id === "sidbGateDesignModal") return null; assert.equal(id, "run-sidb-gate-design"); return button; },
       createElement: () => ({ click() { downloads.push(this.download); }, remove() {} }),
       body: { appendChild() {} },
     },
@@ -290,6 +296,7 @@ context.subject.replaceEditorCode("unsaved circuit");
       assert.equal(options.method, "POST");
       assert.equal(options.headers["Content-Type"], "application/json");
       assert.equal(options.headers["X-CSRF-Token"], "session-token");
+      assert.equal(options.headers["X-Progress-ID"], "run-id");
       requests.push(JSON.parse(options.body));
       return new Promise((resolve) => { finishRequest = resolve; });
     },

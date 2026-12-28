@@ -12,14 +12,14 @@ import threading
 import uuid
 import webbrowser
 from collections.abc import Sequence
-from contextlib import redirect_stdout
+from functools import wraps
 from importlib.metadata import version
 from pathlib import Path
 
 from flask import Flask, cli, jsonify, render_template, request, send_file, session
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from mnt.designer import sidb_design
+from mnt.designer import design_rules, plane, sidb_design
 from mnt.pyfiction.layouts import cartesian_gate_layout, layout_input_port, obstructions
 from mnt.pyfiction.layouts.io import fgl_parsing_error, read_fgl_layout, write_dot_layout, write_fgl_layout
 from mnt.pyfiction.networks.io import read_network
@@ -33,6 +33,7 @@ from mnt.pyfiction.physical_design import (
     orthogonal,
     post_layout_optimization,
     route_path,
+    wiring_reduction,
 )
 from mnt.pyfiction.physical_design.path_finding import a_star
 from mnt.pyfiction.qca.io import write_qca_layout_svg
@@ -64,6 +65,66 @@ verilogs = {}
 
 # The server uses one worker; run at most one native gate search at a time.
 sidb_design_lock = threading.Lock()
+
+
+# Only the latest native update lives here, and only while its POST is running.
+_progress = {}
+_layout_writers = set()
+_state_lock = threading.Lock()
+
+
+def _edits_layout(view):
+    """Keep simultaneous edits in two tabs from overwriting one another."""
+
+    @wraps(view)
+    def exclusive(**kwargs):
+        session_id = session["session_id"]
+        with _state_lock:
+            if session_id in _layout_writers:
+                return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
+            _layout_writers.add(session_id)
+        try:
+            return view(**kwargs)
+        finally:
+            with _state_lock:
+                _layout_writers.remove(session_id)
+
+    return exclusive
+
+
+def _with_progress(view):
+    @wraps(view)
+    def tracked():
+        run_id = request.headers.get("X-Progress-ID")
+        if run_id is None:
+            return view(on_progress=None)
+        if not re.fullmatch("[0-9a-f]{32}", run_id):
+            return jsonify(success=False, error="Invalid progress ID."), 400
+        key = (session["session_id"], run_id)
+        with _state_lock:
+            if key in _progress:
+                return jsonify(success=False, error="This operation is already running."), 409
+            _progress[key] = {}
+
+        def update(task, completed, total):
+            # Native callbacks can run outside Flask's request thread.
+            with _state_lock:
+                _progress[key] = {"task": task, "completed": completed, "total": total}
+
+        try:
+            return view(on_progress=update)
+        finally:
+            with _state_lock:
+                del _progress[key]
+
+    return tracked
+
+
+@app.get("/progress/<run_id>")
+def progress(run_id):
+    with _state_lock:
+        latest = _progress.get((session.get("session_id"), run_id), {})
+    return jsonify(latest)
 
 
 @app.before_request
@@ -111,6 +172,7 @@ def index():
 
 @app.post("/create_layout", defaults={"reset": False})
 @app.post("/reset_layout", defaults={"reset": True})
+@_edits_layout
 def create_layout(reset):
     try:
         data = request.json
@@ -203,6 +265,7 @@ def _fanout_error(layout, source):
 
 
 @app.route("/place_gate", methods=["POST"])
+@_edits_layout
 def place_gate():
     try:
         data = request.json
@@ -281,6 +344,7 @@ def place_gate():
 
 
 @app.route("/delete_gate", methods=["POST"])
+@_edits_layout
 def delete_gate():
     try:
         data = request.json
@@ -314,6 +378,7 @@ def _unpaired_wires(layout):
 
 
 @app.route("/connect_gates", methods=["POST"])
+@_edits_layout
 def connect_gates():
     try:
         data = request.json
@@ -378,6 +443,7 @@ def connect_gates():
 
 
 @app.route("/move_gate", methods=["POST"])
+@_edits_layout
 def move_gate():
     try:
         data = request.json
@@ -424,54 +490,10 @@ def check_design_rules():
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
-        warnings, errors, report = check_design_rules_function(layout)
-
-        return (
-            jsonify(
-                {
-                    "success": True,
-                    "errors": errors,
-                    "warnings": warnings,
-                    "report": report,
-                }
-            ),
-            200,
-        )
+        warnings, errors, report, violations = design_rules.check_design_rules(layout)
+        return jsonify(success=True, errors=errors, warnings=warnings, report=report, violations=violations)
     except Exception:
         return _internal_error_response()
-
-
-def strip_ansi_codes(text):
-    ansi_escape = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
-    return ansi_escape.sub("", text)
-
-
-def format_output(text):
-    # Split the text based on the [i] marker
-    sections = text.split("[i]")
-
-    # Reconstruct the output with proper line breaks
-    formatted = ""
-    for section in sections:
-        stripped = section.strip()
-        if stripped:
-            formatted += f"[i] {stripped}\n"
-    return formatted
-
-
-def check_design_rules_function(layout):
-    # Create a StringIO object to capture the output
-    captured_output = io.StringIO()
-
-    # Redirect stdout to the StringIO object
-    with redirect_stdout(captured_output):
-        warnings, errors = gate_level_drvs(layout, print_report=True)
-
-    # Retrieve the captured output
-    raw_output = captured_output.getvalue()
-    clean_output = strip_ansi_codes(raw_output)
-    output = format_output(clean_output)
-    return warnings, errors, output
 
 
 @app.route("/check_equivalence", methods=["POST"])
@@ -489,14 +511,15 @@ def check_equivalence():
         if not network:
             return jsonify({"success": False, "error": "Network not found."}), 404
 
-        # Call your design rule checking function
-        equivalence, counter_example = check_equivalence_function(layout, network)
+        mapping = plane.input_mapping(network, layout)
+        equivalence, counter_example = check_equivalence_function(layout, network, mapping)
 
         return (
             jsonify(
                 {
                     "success": True,
                     "equivalence": equivalence,
+                    "tiedInputs": bool(mapping),
                     "counter_example": counter_example,
                 }
             ),
@@ -507,9 +530,9 @@ def check_equivalence():
         return _internal_error_response(), 500
 
 
-def check_equivalence_function(layout, network):
+def check_equivalence_function(layout, network, mapping):
     stats = equivalence_checking_stats()
-    eq = equivalence_checking(layout, network, stats)
+    eq = equivalence_checking(network, layout, stats, input_mapping=mapping)
 
     if eq == eq_type.STRONG:
         equivalence = "STRONG"
@@ -520,16 +543,15 @@ def check_equivalence_function(layout, network):
     else:
         equivalence = "NO"
         counter_example = stats.counter_example
-        print(counter_example)
 
     return equivalence, counter_example
 
 
-def _send_layout_file(layout, writer, filename, mimetype, *params):
+def _send_layout_file(layout, writer, filename, mimetype, *params, **options):
     # Each request owns its files; read the result before the temporary directory is removed.
     with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
         path = Path(directory) / filename
-        writer(layout, str(path), *params)
+        writer(layout, str(path), *params, **options)
         content = io.BytesIO(path.read_bytes())
     return send_file(content, as_attachment=True, mimetype=mimetype, download_name=filename)
 
@@ -630,7 +652,8 @@ def export_sidb_layout():
 
 
 @app.route("/design_sidb_layout", methods=["POST"])
-def design_sidb_layout():
+@_with_progress
+def design_sidb_layout(on_progress):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "Expected JSON gate-design settings."}), 400
@@ -689,6 +712,7 @@ def design_sidb_layout():
             mu_minus,
             base,
             timeout,
+            on_progress=on_progress,
         )
     except sidb_design.InvalidLayoutError as error:
         return jsonify({"success": False, "error": str(error)}), 422
@@ -722,6 +746,7 @@ def design_sidb_layout():
 
 
 @app.route("/import_layout", methods=["POST"])
+@_edits_layout
 def import_layout():
     try:
         # Get the uploaded file with the key 'file'
@@ -856,8 +881,16 @@ def import_verilog_code():
         return _internal_error_response()
 
 
+def _store_layout(layout, **details):
+    dimensions, gates = get_layout_information(layout)
+    layouts[session["session_id"]] = layout
+    return jsonify(success=True, layoutDimensions=dimensions, gates=gates, **details)
+
+
 @app.route("/apply_orthogonal", methods=["POST"])
-def apply_orthogonal():
+@_edits_layout
+@_with_progress
+def apply_orthogonal(on_progress):
     try:
         session_id = session["session_id"]
         network = networks.get(session_id)
@@ -891,59 +924,33 @@ def apply_orthogonal():
                     {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
                 )
 
-        layout = orthogonal(network)
+        layout = orthogonal(network, on_progress=on_progress)
 
-        layouts[session_id] = layout  # Update the layout in the session
-
-        layout_dimensions, gates = get_layout_information(layout)
-
-        return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
+        return _store_layout(layout)
     except Exception:
         return _internal_error_response()
 
 
-@app.route("/apply_iosdn", methods=["POST"])
-def apply_iosdn():
+@app.post("/apply_plane")
+@_edits_layout
+@_with_progress
+def apply_plane(on_progress):
+    network = networks.get(session["session_id"])
+    if not network:
+        return jsonify(success=False, error="Save or import Verilog first.")
     try:
-        session_id = session["session_id"]
-        network = networks.get(session_id)
-        if not network:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network not found. Please save or import Verilog code first.",
-                }
-            )
-
-        if network.size() < 3:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network size is less than 3, indicating that not gates are present.",
-                }
-            )
-
-        if network.size() > 500:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network size exceeds 500 nodes and the resulting layout can not be rendered.",
-                }
-            )
-
-        for index, output in enumerate(network.pos()):
-            if network.is_constant(output):
-                return jsonify(
-                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
-                )
-
-        return jsonify({"success": False, "error": "Input-ordering SDN not available in pyfiction yet."})
+        layout, _ = plane.design_plane(network, on_progress=on_progress)
+        return _store_layout(layout, duplicateInputs=layout.num_pis() - network.num_pis())
+    except (ValueError, RuntimeError) as error:
+        return jsonify(success=False, error=str(error))
     except Exception:
         return _internal_error_response()
 
 
 @app.route("/apply_gold", methods=["POST"])
-def apply_gold():
+@_edits_layout
+@_with_progress
+def apply_gold(on_progress):
     try:
         session_id = session["session_id"]
         network = networks.get(session_id)
@@ -982,6 +989,7 @@ def apply_gold():
 
         layout = graph_oriented_layout_design(
             network,
+            on_progress=on_progress,
             mode=gold_effort_mode[mode],
             cost=gold_cost_objective[cost],
             timeout=int(data["timeout"]),
@@ -991,17 +999,8 @@ def apply_gold():
             enable_multithreading=bool(data.get("enable_multithreading")),
         )
         if layout:
-            layouts[session_id] = layout  # Update the layout in the session
-            layout_dimensions, gates = get_layout_information(layout)
-
-            return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
-        else:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "No layout found with the specified parameters.",
-                }
-            )
+            return _store_layout(layout)
+        return jsonify(success=False, error="No layout found with the specified parameters.")
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -1009,7 +1008,9 @@ def apply_gold():
 
 
 @app.route("/apply_exact", methods=["POST"])
-def apply_exact():
+@_edits_layout
+@_with_progress
+def apply_exact(on_progress):
     try:
         session_id = session["session_id"]
         network = networks.get(session_id)
@@ -1064,6 +1065,7 @@ def apply_exact():
                 return jsonify({"success": False, "error": f"{name} must be an integer between 1 and {maximum}."}), 400
         layout = exact(
             network,
+            on_progress=on_progress,
             scheme="2DDWave",
             fixed_size=bool(data.get("fixed_size", False)),
             crossings=bool(data.get("crossings", True)),
@@ -1075,59 +1077,67 @@ def apply_exact():
             **options,
         )
         if layout:
-            layouts[session_id] = layout
-            layout_dimensions, gates = get_layout_information(layout)
-
-            return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
-        else:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "No layout found with the specified parameters.",
-                }
-            )
+            return _store_layout(layout)
+        return jsonify(success=False, error="No layout found with the specified parameters.")
     except RequestEntityTooLarge:
         raise
     except Exception:
         return _internal_error_response()
 
 
-@app.route("/apply_optimization", methods=["POST"])
-def apply_optimization():
+def _refinement_error(layout):
+    if not layout:
+        return "Create or import a layout first."
+    _, errors = gate_level_drvs(layout)
+    if errors:
+        return f"Fix the {errors} design rule {'error' if errors == 1 else 'errors'} before refining this layout."
+    return None
+
+
+@app.post("/apply_wiring_reduction")
+@_edits_layout
+@_with_progress
+def apply_wiring_reduction(on_progress):
     try:
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
+        original = layouts.get(session["session_id"])
+        if error := _refinement_error(original):
+            return jsonify(success=False, error=error)
 
-        if not layout:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Layout not found. Please create a layout first",
-                }
-            )
+        candidate = original.clone()
+        wiring_reduction(candidate, timeout=10000, on_progress=on_progress)
+        before, after = original.num_wires(), candidate.num_wires()
+        if after >= before:
+            return jsonify(success=True, wiresBefore=before, wiresAfter=before, changed=False)
+        if gate_level_drvs(candidate)[1] or equivalence_checking(original, candidate) == eq_type.NO:
+            return jsonify(success=False, error="The reduced layout failed verification. The original is unchanged.")
+        return _store_layout(candidate, wiresBefore=before, wiresAfter=after, changed=True)
+    except ValueError as error:
+        return jsonify(success=False, error=str(error))
+    except Exception:
+        return _internal_error_response()
 
-        _, errors, _ = check_design_rules_function(layout)
-        if errors != 0:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": f"Layout has {errors} errors. Fix them first before optimizing.",
-                }
-            )
 
+@app.route("/apply_optimization", methods=["POST"])
+@_edits_layout
+@_with_progress
+def apply_optimization(on_progress):
+    try:
+        original = layouts.get(session["session_id"])
+        if error := _refinement_error(original):
+            return jsonify(success=False, error=error)
+        layout = original.clone()
         data = request.json
         max_gate_relocations = data.get("max_gate_relocations")
         post_layout_optimization(
             layout,
+            on_progress=on_progress,
             max_gate_relocations=int(max_gate_relocations) if max_gate_relocations is not None else None,
             optimize_pos_only=bool(data.get("optimize_pos_only")),
             planar_optimization=bool(data.get("planar_optimization")),
             timeout=int(data["timeout"]),
         )
 
-        layout_dimensions, gates = get_layout_information(layout)
-
-        return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
+        return _store_layout(layout)
     except RequestEntityTooLarge:
         raise
     except Exception:

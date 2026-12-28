@@ -61,6 +61,13 @@ a:hover { color: var(--blue-dark); }
 .workflow-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-right: 5px; }
 .workflow-group .btn { padding: 7px 11px; }
 
+.design-progress { width: 100%; color: var(--blue-dark); font-size: 13px; font-variant-numeric: tabular-nums; }
+#running-tasks .design-progress { padding: 0 4px 14px; }
+.progress-label { display: flex; align-items: baseline; gap: 12px; }
+.progress-label span { flex: 1; }
+.progress-label time { color: var(--muted); }
+.design-progress progress { display: block; width: 100%; height: 7px; margin-top: 5px; accent-color: var(--blue); }
+
 .workspace-grid { display: grid; grid-template-columns: minmax(290px, .72fr) minmax(0, 2fr); gap: 20px; align-items: stretch; }
 .editor-panel, .layout-panel { min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: 0 12px 34px #17223807, 0 2px 5px #17223803; }
 .layout-panel { border-color: #d1dced; box-shadow: 0 12px 40px #2858ac0c, 0 1px 3px #17223805; }
@@ -126,6 +133,14 @@ a:hover { color: var(--blue-dark); }
 .circuit-tile path { fill: none; stroke: #597cab; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .circuit-tile-logic rect { fill: #2858ac; stroke: #2f63ba; }
 .circuit-tile-logic path { stroke: #fff; }
+#rule-navigator { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #fff1f0; color: #962218; border-top: 1px solid #f5cecb; font-size: 13px; }
+#rule-navigator[data-severity="warning"] { background: #fff7e4; color: #805100; border-color: #efdcaf; }
+.rule-detail { flex: 1; }
+.rule-detail strong { display: block; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
+.rule-controls { display: flex; gap: 5px; align-items: center; font-variant-numeric: tabular-nums; }
+.rule-controls .btn-icon { background: transparent; color: inherit; }
+.rule-controls .btn-close { font-size: 11px; margin-left: 6px; }
+#violations-list { white-space: pre-wrap; margin: 0; font: inherit; line-height: 1.65; }
 .canvas-footer { min-height: 49px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 9px 15px; border-top: 1px solid var(--line); background: #fcfcfd; border-radius: 0 0 var(--radius) var(--radius); }
 .clock-legend { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
 .legend-label { margin-right: 3px; }
@@ -192,6 +207,15 @@ kbd { color: #515a68; background: #f0f2f6; border: 1px solid #dde2ea; border-rad
 @media (forced-colors: active) { .workspace-heading h1 { background: none; -webkit-text-fill-color: CanvasText; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 @media (min-width: 1500px) { #editor-container { min-height: 500px; } .canvas-stage, #cy { min-height: 380px; } }
+@media (min-width: 901px) and (max-width: 1279px) {
+  .workflow-label { flex-basis: 100%; }
+  .workflow-group .btn { padding-inline: 8px; font-size: 13px; }
+  .workflow-panel { display: grid; grid-template-columns: auto auto auto; align-items: start; }
+}
+@media (min-width: 901px) and (max-width: 1060px) {
+  .workflow-group .btn i { display: none; }
+  .workflow-group .btn { padding-inline: 7px; font-size: 12px; }
+}
 @media (max-width: 1199px) {
   .header-inner, .designer-shell { width: calc(100% - 40px); }
   .workflow-panel { gap: 12px 18px; }
@@ -225,14 +249,16 @@ kbd { color: #515a68; background: #f0f2f6; border: 1px solid #dde2ea; border-rad
   .workspace-heading h1 { font-size: 26px; }
   .workspace-heading p { max-width: 290px; line-height: 1.65; }
   .workflow-panel { padding: 13px; }
-  .workflow-group { gap: 6px; }
-  .workflow-label { flex-basis: 100%; margin-bottom: 3px; }
+  .workflow-group { display: grid; width: 100%; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .workflow-label { grid-column: 1 / -1; margin-bottom: 3px; }
   .workflow-group .btn { font-size: 12px; padding: 7px 9px; }
   .panel-header { padding: 17px 16px; }
   .layout-metrics { font-size: 10px; gap: 5px; }
   .layout-actions { margin-left: auto; }
   .gate-toolbar { padding: 10px; }
   .canvas-stage, #cy { min-height: 350px; }
+  #rule-navigator { flex-direction: column; align-items: stretch; gap: 4px; }
+  .rule-controls .btn-close { margin-left: auto; }
   .canvas-footer { gap: 8px; }
   .canvas-tools { margin-left: auto; }
   #active-tool { display: none; }

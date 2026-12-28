@@ -90,11 +90,30 @@ Use `--help` to see the options, or choose another port and open the browser you
 $ mnt-designer --port 5053 --no-browser
 ```
 
+## Design and verification
+
+- **PLANE** creates a crossing-free layout by duplicating logic and, when needed, input pins. For example, `b#P2`
+  carries the same signal as `b`. Designer checks the result against the Verilog before displaying it. To keep the
+  canvas responsive, PLANE accepts up to 150 network nodes and 150 outputs, limits expansion to 500 nodes and
+  displays at most 10,000 tiles.
+- **Reduce wires** tries shorter routes on a copy of the current 2DDWave layout with a 10-second search budget.
+  Designer keeps the result only if it has fewer wire tiles, passes design rules and preserves the logic.
+- **Design rules** highlights errors in red and warnings in amber. Use the arrows below the canvas to visit
+  affected tiles, or select a highlighted tile with no editing tool active. The report also lists issues that
+  have no tile, such as a missing output.
+
+Long operations show elapsed time and native progress. Counts apply to the current stage and may restart for each
+SiDB gate. A moving bar indicates that the algorithm does not know the total yet.
+
 ## FGL compatibility
 
 Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design
 rules before exporting. If a legacy layout has upper wires above empty tiles, Designer offers to move those wires
 to the ground layer in the exported copy. Open new exports with fiction 0.9.0 or later.
+
+When PLANE duplicates inputs, Designer marks the FGL layout name with `[PLANE copies]`. Equivalence checking
+ties the numbered copies together only if this marker and the complete set of input names match. Keep both when
+editing an exported file.
 
 ## SiDB gate design
 
@@ -141,8 +160,9 @@ pyfiction wheel.
 ## Hosting notes
 
 The built-in server is intended for local use and binds to loopback by default. For deployment, use a production WSGI
-server with `mnt.designer.app:app` and **one worker process**: layouts and logic networks are held in process-local memory,
-not shared between workers, and are lost when the server restarts. Export work you want to keep.
+server with `mnt.designer.app:app` and **one worker process**. Configure at least two threads so progress requests can
+run alongside the design operation. Layouts and logic networks live in process memory and are lost when the server
+restarts. Export work you want to keep.
 
 Only loopback hostnames are accepted by default. An explicit non-wildcard `--host` is also accepted. For a reverse proxy
 or wildcard bind, set `MNT_DESIGNER_TRUSTED_HOSTS` to the comma-separated public hostnames (for example,
