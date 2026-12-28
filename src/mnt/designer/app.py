@@ -1063,12 +1063,32 @@ def apply_gold(on_progress):
                 )
 
         data = request.json
+        if not isinstance(data, dict):
+            return jsonify(success=False, error="GOLD parameters must be a JSON object."), 400
         mode = data.get("mode")
         if mode not in ("HIGH_EFFICIENCY", "HIGH_EFFORT", "HIGHEST_EFFORT"):
             return jsonify({"success": False, "error": f"Unknown mode: {mode}."})
         cost = data.get("cost")
         if cost not in ("AREA", "WIRES", "CROSSINGS", "ACP"):
             return jsonify({"success": False, "error": f"Unknown cost objective: {cost}."})
+
+        seed = data.get("seed")
+        if "seed" in data and (type(seed) is not int or not 0 <= seed <= 4294967295):
+            return jsonify(success=False, error="Use an integer seed between 0 and 4294967295."), 400
+        # The native limit (2**20 per gap) could exhaust the canvas on the inputs alone.
+        spacing = data.get("tiles_to_skip_between_pis", 0)
+        pins = network.num_pis()
+        max_spacing = (10_000 - pins) // max(1, pins - 1)
+        if type(spacing) is not int or not 0 <= spacing <= max_spacing:
+            return jsonify(
+                success=False, error=f"Choose 0 to {max_spacing} empty tiles between inputs for this network."
+            ), 400
+        vary_spacing = data.get("randomize_tiles_to_skip_between_pis", False)
+        straight = data.get("straight_inverters", False)
+        if type(vary_spacing) is not bool or type(straight) is not bool:
+            return jsonify(success=False, error="Use true or false for spacing variation and straight inverters."), 400
+        if vary_spacing and not spacing:
+            return jsonify(success=False, error="Choose a positive input spacing before varying it."), 400
 
         layout = graph_oriented_layout_design(
             network,
@@ -1080,6 +1100,10 @@ def apply_gold(on_progress):
             planar=bool(data.get("planar")),
             return_first=bool(data.get("return_first")),
             enable_multithreading=bool(data.get("enable_multithreading")),
+            seed=seed,
+            straight_inverters=straight,
+            tiles_to_skip_between_pis=spacing,
+            randomize_tiles_to_skip_between_pis=vary_spacing,
         )
         if layout:
             return _store_layout(layout)
@@ -1137,6 +1161,7 @@ def apply_exact(on_progress):
         limits = {
             "upper_bound_x": 65535,
             "upper_bound_y": 65535,
+            "upper_bound_area": 65535,
             "num_threads": (1 << (8 * struct.calcsize("P"))) - 1,
             "timeout": 4294967295,
         }
@@ -1146,11 +1171,17 @@ def apply_exact(on_progress):
             maximum = limits[name]
             if type(value) is not int or not 1 <= value <= maximum:
                 return jsonify({"success": False, "error": f"{name} must be an integer between 1 and {maximum}."}), 400
+        fixed_size = data.get("fixed_size", False)
+        if type(fixed_size) is not bool:
+            return jsonify(success=False, error="Use true or false for fixed size."), 400
+        both_axes = "upper_bound_x" in options and "upper_bound_y" in options
+        if fixed_size and "upper_bound_area" not in options and not both_axes:
+            return jsonify(success=False, error="For a fixed size, set the area or both dimensions."), 400
         layout = exact(
             network,
             on_progress=on_progress,
             scheme="2DDWave",
-            fixed_size=bool(data.get("fixed_size", False)),
+            fixed_size=fixed_size,
             crossings=bool(data.get("crossings", True)),
             border_io=bool(data.get("border_io", True)),
             straight_inverters=bool(data.get("straight_inverters", False)),

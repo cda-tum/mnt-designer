@@ -394,51 +394,29 @@
           </div>
           <div class="modal-body">
             <form id="exact-params-form">
-              <!-- Upper Bound X -->
-              <div class="mb-4">
-                <label for="exact-upper-bound-x" class="form-label">
-                  Upper Bound X
-                </label>
-                <input
-                  type="number"
-                  class="form-control"
-                  id="exact-upper-bound-x"
-                  placeholder="Enter upper bound X dimension"
-                  min="1"
-                  max="65535"
-                  step="1"
-                  aria-describedby="exact-upper-bound-x-help"
-                />
-                <small
-                  id="exact-upper-bound-x-help"
-                  class="form-text text-muted"
-                >
-                  Number of tiles to use as an upper bound in x direction.
+              <fieldset class="mb-4">
+                <legend class="form-label">Layout limits (tiles)</legend>
+                <div class="row g-3">
+                  <div class="col-sm-4">
+                    <label class="form-label" for="exact-upper-bound-x">Width</label>
+                    <input type="number" class="form-control" id="exact-upper-bound-x"
+                           min="1" max="65535" step="1" placeholder="1000" />
+                  </div>
+                  <div class="col-sm-4">
+                    <label class="form-label" for="exact-upper-bound-y">Height</label>
+                    <input type="number" class="form-control" id="exact-upper-bound-y"
+                           min="1" max="65535" step="1" placeholder="1000" />
+                  </div>
+                  <div class="col-sm-4">
+                    <label class="form-label" for="exact-upper-bound-area">Area</label>
+                    <input type="number" class="form-control" id="exact-upper-bound-area"
+                           min="1" max="65535" step="1" placeholder="Optional" aria-describedby="exact-area-help" />
+                  </div>
+                </div>
+                <small class="form-text text-muted" id="exact-area-help">
+                  Limit the total number of tiles without choosing a shape. Width and height limits still apply.
                 </small>
-              </div>
-
-              <!-- Upper Bound Y -->
-              <div class="mb-4">
-                <label for="exact-upper-bound-y" class="form-label">
-                  Upper Bound Y
-                </label>
-                <input
-                  type="number"
-                  class="form-control"
-                  id="exact-upper-bound-y"
-                  placeholder="Enter upper bound Y dimension"
-                  min="1"
-                  max="65535"
-                  step="1"
-                  aria-describedby="exact-upper-bound-y-help"
-                />
-                <small
-                  id="exact-upper-bound-y-help"
-                  class="form-text text-muted"
-                >
-                  Number of tiles to use as an upper bound in y direction.
-                </small>
-              </div>
+              </fieldset>
 
               <!-- Fixed Size -->
               <fieldset class="mb-4">
@@ -478,7 +456,7 @@
                   id="exact-fixed-size-help"
                   class="form-text text-muted"
                 >
-                  Investigate only aspect ratios matching the upper bounds.
+                  Set an area or both dimensions. Exact searches only the smaller of the area and width × height.
                 </small>
               </fieldset>
 
@@ -1009,6 +987,46 @@
                   Choose the primary metric for evaluating layout costs.
                 </small>
               </div>
+
+              <div class="mb-4">
+                <label for="gold-seed" class="form-label">Random seed</label>
+                <input type="number" class="form-control" id="gold-seed" min="0" max="4294967295"
+                       step="1" placeholder="Random each run" aria-describedby="gold-seed-help" />
+                <small id="gold-seed-help" class="form-text text-muted">
+                  Reuse a seed to repeat random choices. Timeouts and parallel searches can still change the result.
+                </small>
+              </div>
+
+              <fieldset class="mb-4">
+                <legend class="visually-hidden">Placement constraints</legend>
+                <details>
+                  <summary class="form-label">Advanced placement</summary>
+                  <div class="row g-3">
+                    <div class="col-sm-6">
+                      <label class="form-label" for="gold-input-spacing">Empty tiles between inputs</label>
+                      <input type="number" class="form-control" id="gold-input-spacing" min="0" max="10000"
+                             step="1" value="0" required aria-describedby="gold-spacing-help" />
+                      <div class="form-check mt-2">
+                        <input type="checkbox" class="form-check-input" id="gold-vary-spacing" value="true"
+                               disabled aria-describedby="gold-spacing-help" />
+                        <label class="form-check-label" for="gold-vary-spacing">Vary input spacing</label>
+                      </div>
+                      <small class="form-text text-muted" id="gold-spacing-help">
+                        With variation enabled, GOLD may leave one fewer tile in each gap.
+                      </small>
+                    </div>
+                    <div class="col-sm-6">
+                      <div class="form-check">
+                        <input type="checkbox" class="form-check-input" id="gold-straight-inverters" value="true" />
+                        <label class="form-check-label" for="gold-straight-inverters">Straight inverters</label>
+                      </div>
+                      <small class="form-text text-muted">
+                        Require wires to pass straight through inverters without turning.
+                      </small>
+                    </div>
+                  </div>
+                </details>
+              </fieldset>
 
               <!-- Enable Multithreading Options -->
               <fieldset class="mb-4">

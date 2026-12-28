@@ -518,6 +518,12 @@ endmodule
   $("#plane-button").on("click", () => runLayout("plane", "PLANE"));
   $("#wiring-button").on("click", () => runLayout("wiring_reduction", "Wire reduction"));
 
+  $("#gold-input-spacing").on("input", function () {
+    const canVary = this.valueAsNumber > 0;
+    $("#gold-vary-spacing").prop("disabled", !canVary);
+    if (!canVary) $("#gold-vary-spacing").prop("checked", false);
+  });
+
   // Gold Button Click Event (opens modal automatically due to data-bs-toggle)
   $("#apply-gold").on("click", function () {
     if (!document.getElementById("gold-params-form").reportValidity()) return;
@@ -541,6 +547,7 @@ endmodule
 
     // Cost Metric (Remains as Select)
     const cost = $("#gold-cost").val();
+    const seed = $("#gold-seed").val();
 
     // Enable Multithreading
     const enable_multithreading =
@@ -555,6 +562,10 @@ endmodule
       planar: planar,
       cost: cost,
       enable_multithreading: enable_multithreading,
+      seed: seed === "" ? undefined : Number(seed),
+      tiles_to_skip_between_pis: Number($("#gold-input-spacing").val()),
+      randomize_tiles_to_skip_between_pis: $("#gold-vary-spacing:checked").val() === "true",
+      straight_inverters: $("#gold-straight-inverters:checked").val() === "true",
     };
 
     runLayout("gold", "GOLD", requestData);
@@ -564,16 +575,13 @@ endmodule
   $("#apply-exact").on("click", function () {
     if (!document.getElementById("exact-params-form").reportValidity()) return;
 
-    // Collect the parameter values from the modal form
-    // Upper Bound X
-    const upper_bound_x = Number($("#exact-upper-bound-x").val() || 1000);
-
-    // Upper Bound Y
-    const upper_bound_y = Number($("#exact-upper-bound-y").val() || 1000);
-
-    // Fixed Size
     const fixed_size =
       $("input[name='exact-fixed-size']:checked").val() === "true";
+    const area = $("#exact-upper-bound-area").val();
+    // A fixed layout requires an explicit tile count or both dimensions.
+    const fallback = fixed_size && !area ? undefined : 1000;
+    const upper_bound_x = Number($("#exact-upper-bound-x").val()) || fallback;
+    const upper_bound_y = Number($("#exact-upper-bound-y").val()) || fallback;
 
     // Number of Threads
     const num_threads = Number($("#exact-num-threads").val());
@@ -609,6 +617,7 @@ endmodule
     const requestData = {
       upper_bound_x: upper_bound_x,
       upper_bound_y: upper_bound_y,
+      upper_bound_area: area === "" ? undefined : Number(area),
       fixed_size: fixed_size,
       num_threads: num_threads,
       crossings: crossings,

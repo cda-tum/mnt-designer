@@ -173,6 +173,21 @@ for (const [name, start, end] of [
     assert.equal(params.upper_bound_x, 1000, "only optional blank bounds use the default");
     assert.equal(params.upper_bound_y, 1000);
     assert.equal(params.timeout, 1000, "valid timeouts must be preserved");
+    assert.equal(params.upper_bound_area, undefined);
+    values["#exact-upper-bound-area"] = "24";
+    callback();
+    assert.equal(JSON.parse(request.data).upper_bound_area, 24);
+  } else if (name === "gold") {
+    assert.equal(JSON.parse(request.data).seed, undefined);
+    values["#gold-seed"] = "0";
+    values["#gold-input-spacing"] = "2";
+    values["#gold-vary-spacing:checked"] = values["#gold-straight-inverters:checked"] = "true";
+    callback();
+    const params = JSON.parse(request.data);
+    assert.equal(params.seed, 0);
+    assert.equal(params.tiles_to_skip_between_pis, 2);
+    assert.equal(params.randomize_tiles_to_skip_between_pis, true);
+    assert.equal(params.straight_inverters, true);
   }
 }
 console.log("PASS: algorithm forms validate before submitting and preserve optional Exact defaults");
