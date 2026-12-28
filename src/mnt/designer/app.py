@@ -941,8 +941,10 @@ def apply_plane(on_progress):
     try:
         layout, _ = plane.design_plane(network, on_progress=on_progress)
         return _store_layout(layout, duplicateInputs=layout.num_pis() - network.num_pis())
-    except (ValueError, RuntimeError) as error:
-        return jsonify(success=False, error=str(error))
+    except plane.PlaneError as error:
+        return jsonify(success=False, error=error.user_message)
+    except (ValueError, RuntimeError):
+        return jsonify(success=False, error="PLANE could not route this network. Try a smaller circuit or GOLD.")
     except Exception:
         return _internal_error_response()
 
@@ -1111,8 +1113,8 @@ def apply_wiring_reduction(on_progress):
         if gate_level_drvs(candidate)[1] or equivalence_checking(original, candidate) == eq_type.NO:
             return jsonify(success=False, error="The reduced layout failed verification. The original is unchanged.")
         return _store_layout(candidate, wiresBefore=before, wiresAfter=after, changed=True)
-    except ValueError as error:
-        return jsonify(success=False, error=str(error))
+    except ValueError:
+        return jsonify(success=False, error="Wire reduction requires a connected 2DDWave layout with valid routes.")
     except Exception:
         return _internal_error_response()
 

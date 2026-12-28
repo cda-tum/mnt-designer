@@ -16,6 +16,14 @@ _COPY_MARKER = "#P"
 _LAYOUT_MARKER = "[PLANE copies]"
 
 
+class PlaneError(ValueError):
+    """A PLANE constraint with a message suitable for display in the editor."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.user_message = message
+
+
 def _pin_labels(names: list[str]) -> list[str]:
     """Mark additional physical copies of a signal explicitly in FGL."""
     counts = Counter()
@@ -49,15 +57,15 @@ def design_plane(
 ) -> tuple[cartesian_gate_layout, list[int]]:
     """Balance, planarize and place a small network within interactive size limits."""
     if not network.num_pis() or not network.num_pos():
-        raise ValueError("PLANE requires primary inputs and outputs.")
+        raise PlaneError("PLANE requires primary inputs and outputs.")
     if network.size() > _MAX_INPUT_NODES or network.num_pos() > _MAX_INPUT_NODES:
-        raise ValueError(f"PLANE supports up to {_MAX_INPUT_NODES} network nodes and {_MAX_INPUT_NODES} outputs.")
+        raise PlaneError(f"PLANE supports up to {_MAX_INPUT_NODES} network nodes and {_MAX_INPUT_NODES} outputs.")
     if any(network.is_constant(driver) for driver in network.pos()):
-        raise ValueError("PLANE cannot route constant or unconnected outputs.")
+        raise PlaneError("PLANE cannot route constant or unconnected outputs.")
 
     balanced = network_balancing(network, unify_outputs=True, buffer_constant_outputs=False, on_progress=on_progress)
     if balanced.size() > _MAX_EXPANDED_NODES:
-        raise ValueError(f"Balancing exceeds the PLANE limit of {_MAX_EXPANDED_NODES} nodes.")
+        raise PlaneError(f"Balancing exceeds the PLANE limit of {_MAX_EXPANDED_NODES} nodes.")
     # Limit duplication during planarization. The final fanout and balancing buffers
     # are additional nodes, so check the result again before allocating the layout.
     planar, mapping = planarization(
@@ -67,13 +75,13 @@ def design_plane(
         on_progress=on_progress,
     )
     if planar.size() > _MAX_EXPANDED_NODES:
-        raise ValueError(f"Planarization exceeds the PLANE limit of {_MAX_EXPANDED_NODES} nodes.")
+        raise PlaneError(f"Planarization exceeds the PLANE limit of {_MAX_EXPANDED_NODES} nodes.")
 
     layout = plane(planar, on_progress=on_progress)
     if layout.width() * layout.height() > _MAX_TILES:
-        raise ValueError(f"The PLANE layout exceeds {_MAX_TILES:,} tiles.")
+        raise PlaneError(f"The PLANE layout exceeds {_MAX_TILES:,} tiles.")
     if gate_level_drvs(layout)[1]:
-        raise ValueError("PLANE could not connect all gates and terminals. Check for unused inputs.")
+        raise PlaneError("PLANE could not connect all gates and terminals. Check for unused inputs.")
 
     if layout.num_pis() > network.num_pis():
         layout.set_layout_name(f"{_LAYOUT_MARKER} {layout.get_layout_name()}".rstrip())
@@ -82,7 +90,7 @@ def design_plane(
             if label != names[i]:
                 layout.set_input_name(i, label)
         if input_mapping(network, layout) != mapping:
-            raise ValueError("PLANE requires unique, named inputs for duplicated signals.")
+            raise PlaneError("PLANE requires unique, named inputs for duplicated signals.")
     if equivalence_checking(network, layout, input_mapping=mapping) == eq_type.NO:
-        raise ValueError("PLANE produced a layout that does not match the input network.")
+        raise PlaneError("PLANE produced a layout that does not match the input network.")
     return layout, mapping
