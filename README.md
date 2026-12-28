@@ -105,6 +105,16 @@ $ mnt-designer --port 5053 --no-browser
 Long operations show elapsed time and native progress. Counts apply to the current stage and may restart for each
 SiDB gate. A moving bar indicates that the algorithm does not know the total yet.
 
+## Inspect and export layouts
+
+Select **Inspect** beside the layout dimensions to see the gate counts, critical path (including wires and
+terminals) and cycles per result. You can inspect the gate counts even while a layout is unfinished.
+
+Switch between **QCA ONE**, **molecular QCA (SIM(7))** and **SiDB (Bestagon)** to zoom in and save the drawing
+as SVG. Previews support up to 10,000 mapped cells and omit the empty SiDB lattice sites. Use **Export** for
+larger layouts or an SVG with the full lattice. QCADesigner (`.qca`) and SiQAD (`.sqd`) files are available
+from either menu.
+
 ## FGL compatibility
 
 Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design

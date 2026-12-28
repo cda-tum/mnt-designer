@@ -51,4 +51,10 @@ def test_import_edit_and_export(page, live_url):
     assert download.value.suggested_filename == "layout.fgl"
     layout = ElementTree.fromstring(Path(download.value.path()).read_text())
     assert layout.find(".//gate") is not None
+    page.locator("#inspect-button").click()
+    expect(page.locator("#cell-count")).to_contain_text("QCA ONE")
+    page.get_by_role("button", name="Molecular QCA", exact=True).click()
+    expect(page.locator("#cell-count")).to_contain_text("SIM(7)")
+    page.keyboard.press("Escape")
+    expect(page.locator("#inspectorModal")).to_be_hidden()
     assert not errors

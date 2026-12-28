@@ -23,6 +23,9 @@ EXPORTS = {
     "/export_dot_layout": "layout.dot",
     "/export_qca_layout": "layout_qca.svg",
     "/export_sidb_layout": "layout_sidb.svg",
+    "/export_mol_qca_layout": "layout_mol_qca.svg",
+    "/export_qca_layout?format=qca": "layout_qca.qca",
+    "/export_sidb_layout?format=sqd": "layout_sidb.sqd",
 }
 
 
@@ -159,6 +162,9 @@ def test_exports_and_fgl_roundtrip(placed, tmp_path, monkeypatch):
         if filename.endswith(".svg"):
             assert response.mimetype == "image/svg+xml"
             assert ElementTree.fromstring(response.data).tag.endswith("svg")
+    assert b"QCADCell" in exports["/export_qca_layout?format=qca"]
+    assert ElementTree.fromstring(exports["/export_sidb_layout?format=sqd"]).tag == "siqad"
+    assert placed.get("/export_qca_layout?format=sqd").status_code == 400
     assert not list(tmp_path.iterdir())
     post(placed, "/reset_layout", {"x": 2, "y": 2})
     imported = placed.post("/import_layout", data={"file": (io.BytesIO(exports["/export_layout"]), "example.fgl")})

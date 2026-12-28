@@ -159,6 +159,9 @@
             <div class="panel-actions layout-metrics" aria-label="Layout statistics">
               <span class="layout-metric" id="layout-size">No layout</span>
               <span class="layout-metric" id="layout-gates">0 occupied tiles</span>
+              <button type="button" class="btn btn-quiet" id="inspect-button" data-bs-toggle="modal" data-bs-target="#inspectorModal" disabled>
+                <i class="fas fa-microscope" aria-hidden="true"></i> Inspect
+              </button>
             </div>
           </header>
           <div class="layout-toolbar">
@@ -191,7 +194,11 @@
                   <li><button type="button" id="export-dot-layout-button" class="dropdown-item">DOT layout <span class="export-format">.dot</span></button></li>
                   <li><hr class="dropdown-divider" /></li>
                   <li><button type="button" id="export-qca-layout-button" class="dropdown-item">QCA cell layout <span class="export-format">.svg</span></button></li>
+                  <li><button type="button" id="export-mol-qca-layout-button" class="dropdown-item">Molecular QCA (SIM(7)) <span class="export-format">.svg</span></button></li>
                   <li><button type="button" id="export-sidb-layout-button" class="dropdown-item">SiDB layout (Bestagon) <span class="export-format">.svg</span></button></li>
+                  <li><hr class="dropdown-divider" /></li>
+                  <li><button type="button" id="export-qcadesigner-button" class="dropdown-item">QCADesigner <span class="export-format">.qca</span></button></li>
+                  <li><button type="button" id="export-siqad-button" class="dropdown-item">SiQAD (Bestagon) <span class="export-format">.sqd</span></button></li>
                   <li><button type="button" id="sidb-gate-design-button" class="dropdown-item" data-bs-toggle="modal" data-bs-target="#sidbGateDesignModal">Design SiDB gates…</button></li>
                 </ul>
               </div>
@@ -1261,6 +1268,8 @@
       </div>
     </div>
 
+    {% include "inspector.html" %}
+
     <div class="modal fade" id="sidbGateDesignModal" tabindex="-1" aria-labelledby="sidbGateDesignModalLabel" aria-hidden="true">
       <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
         <div class="modal-content">
@@ -1378,6 +1387,7 @@
       crossorigin="anonymous"
     ></script>
     <!-- Custom Script -->
+    <script src="{{ url_for('static', filename='js/inspector.js') }}"></script>
     <script src="{{ url_for('static', filename='js/script.js') }}"></script>
   </body>
 </html>

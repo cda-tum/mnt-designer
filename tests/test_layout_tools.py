@@ -36,6 +36,24 @@ def test_plane_duplicate_inputs_survive_fgl_roundtrip(client):
     assert verification["tiedInputs"]
 
 
+def test_inspector_uses_one_layout_for_timing_preview_and_download(client):
+    post(client, "/save_verilog_code", {"code": HALF_ADDER})
+    result = post(client, "/apply_orthogonal")
+    report = client.get("/layout_report").get_json()
+    assert report["gates"] == {"AND": 1, "XOR": 1}
+    assert (report["criticalPath"], report["cyclesPerResult"]) == (10, 1)
+    headers = {"X-Layout-Revision": report["revision"]}
+    preview = client.get("/export_sidb_layout?preview=1", headers=headers)
+    assert preview.mimetype == "image/svg+xml"
+    assert int(preview.headers["X-Cell-Count"]) > 0
+
+    gate = next(g for g in result["gates"] if g["type"] == "and")
+    post(client, "/delete_gate", {"x": gate["x"], "y": gate["y"]})
+    assert client.get("/export_sidb_layout?format=sqd", headers=headers).status_code == 409
+    unfinished = client.get("/layout_report").get_json()
+    assert unfinished["errors"] and unfinished["criticalPath"] is None
+
+
 def test_wiring_reduction_shortens_wires_and_rejects_broken_layout(client):
     post(client, "/save_verilog_code", {"code": HALF_ADDER})
     post(client, "/apply_orthogonal")

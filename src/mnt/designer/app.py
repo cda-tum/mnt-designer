@@ -22,10 +22,12 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from mnt.designer import design_rules, plane, sidb_design
 from mnt.pyfiction.layouts import cartesian_gate_layout, layout_input_port, obstructions
 from mnt.pyfiction.layouts.io import fgl_parsing_error, read_fgl_layout, write_dot_layout, write_fgl_layout
+from mnt.pyfiction.mol_qca.io import write_mol_qca_layout_svg
 from mnt.pyfiction.networks.io import read_network
 from mnt.pyfiction.physical_design import (
     apply_bestagon_library,
     apply_qca_one_library,
+    apply_sim7_mol_library,
     gold_cost_objective,
     gold_effort_mode,
     graph_oriented_layout_design,
@@ -36,9 +38,16 @@ from mnt.pyfiction.physical_design import (
     wiring_reduction,
 )
 from mnt.pyfiction.physical_design.path_finding import a_star
-from mnt.pyfiction.qca.io import write_qca_layout_svg
-from mnt.pyfiction.sidb.io import write_sidb_layout_svg
-from mnt.pyfiction.verification import eq_type, equivalence_checking, equivalence_checking_stats, gate_level_drvs
+from mnt.pyfiction.qca.io import write_qca_layout, write_qca_layout_svg
+from mnt.pyfiction.sidb.io import sidb_lattice_mode, write_sidb_layout_svg, write_sqd_layout
+from mnt.pyfiction.verification import (
+    count_gate_types,
+    critical_path_length_and_throughput,
+    eq_type,
+    equivalence_checking,
+    equivalence_checking_stats,
+    gate_level_drvs,
+)
 
 try:
     from mnt.pyfiction.physical_design import exact
@@ -70,6 +79,7 @@ sidb_design_lock = threading.Lock()
 # Only the latest native update lives here, and only while its POST is running.
 _progress = {}
 _layout_writers = set()
+_layout_revisions = {}
 _state_lock = threading.Lock()
 
 
@@ -83,6 +93,7 @@ def _edits_layout(view):
             if session_id in _layout_writers:
                 return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
             _layout_writers.add(session_id)
+            _layout_revisions.pop(session_id, None)
         try:
             return view(**kwargs)
         finally:
@@ -605,48 +616,118 @@ def export_dot_layout():
         return _internal_error_response()
 
 
-@app.route("/export_qca_layout", methods=["GET"])
-def export_qca_layout():
-    try:
+def _with_layout_snapshot(view):
+    """Keep the report, previews and native downloads on the same layout across tabs."""
+
+    @wraps(view)
+    def snapshot(**kwargs):
         session_id = session.get("session_id")
-        layout = layouts.get(session_id)
+        with _state_lock:
+            if session_id in _layout_writers:
+                return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
+            layout = layouts.get(session_id)
+            if layout is None or layout.is_empty():
+                return jsonify(success=False, error="Place or import a circuit first."), 404
+            revision = _layout_revisions.setdefault(session_id, uuid.uuid4().hex)
+            if request.headers.get("X-Layout-Revision", revision) != revision:
+                return jsonify(success=False, error="The layout changed. Reopen the inspector to refresh it."), 409
+            copy = layout.clone()
+        return view(copy, revision, **kwargs)
 
-        if not layout:
-            return jsonify({"success": False, "error": "Layout not found."})
+    return snapshot
 
-        try:
-            cell_level_layout = apply_qca_one_library(layout)
-        except (ValueError, OverflowError):
-            return jsonify(
-                {"success": False, "error": "QCA ONE cannot map this layout. Check gate types and orientations."}
-            ), 422
-        return _send_layout_file(cell_level_layout, write_qca_layout_svg, "layout_qca.svg", "image/svg+xml")
 
+@app.get("/layout_report")
+@_with_layout_snapshot
+def layout_report(layout, revision):
+    """Calculate timing on demand, leaving unfinished layouts available for inspection."""
+    try:
+        counts = count_gate_types(layout)
+        gates = {
+            "AND": counts.num_and2,
+            "OR": counts.num_or2,
+            "NOT": counts.num_inv,
+            "NAND": counts.num_nand2,
+            "NOR": counts.num_nor2,
+            "XOR": counts.num_xor2,
+            "XNOR": counts.num_xnor2,
+        }
+        gates["Other"] = layout.num_gates() - sum(gates.values())
+        _, errors = gate_level_drvs(layout)
+        path = cycles = None
+        if not errors and layout.num_pos():
+            try:
+                path, cycles = critical_path_length_and_throughput(layout)
+            except ValueError:
+                # The timing analysis also requires complete, acyclic output paths.
+                pass
+        return jsonify(
+            success=True,
+            revision=revision,
+            width=layout.width(),
+            height=layout.height(),
+            inputs=layout.num_pis(),
+            outputs=layout.num_pos(),
+            gates={name: count for name, count in gates.items() if count},
+            wires=layout.num_wires(),
+            fanouts=counts.num_fanout,
+            crossings=layout.num_crossings(),
+            criticalPath=path,
+            cyclesPerResult=cycles,
+            errors=errors,
+        )
     except Exception:
         return _internal_error_response()
 
 
-@app.route("/export_sidb_layout", methods=["GET"])
-def export_sidb_layout():
+@app.get("/export_qca_layout", defaults={"technology": "qca"})
+@app.get("/export_mol_qca_layout", defaults={"technology": "mol_qca"})
+@app.get("/export_sidb_layout", defaults={"technology": "sidb"})
+@_with_layout_snapshot
+def export_cell_layout(layout, _revision, technology):
+    """Use the same library for the preview and the corresponding native export."""
+    file_format = request.args.get("format", "svg")
+    preview = request.args.get("preview") == "1"
+    output = {
+        ("qca", "svg"): (write_qca_layout_svg, "layout_qca.svg"),
+        ("qca", "qca"): (write_qca_layout, "layout_qca.qca"),
+        ("mol_qca", "svg"): (write_mol_qca_layout_svg, "layout_mol_qca.svg"),
+        ("sidb", "svg"): (write_sidb_layout_svg, "layout_sidb.svg"),
+        ("sidb", "sqd"): (write_sqd_layout, "layout_sidb.sqd"),
+    }.get((technology, file_format))
+    if output is None or (preview and file_format != "svg"):
+        return jsonify(success=False, error="Unsupported file format for this technology."), 400
+    writer, filename = output
+
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
+        options = {}
+        if technology == "sidb":
+            cells = apply_bestagon_library(hexagonalization(layout))
+            count = cells.num_dots()
+            if preview:
+                # Drawing every empty lattice site can dwarf the actual circuit.
+                options = {"lattice_mode": sidb_lattice_mode.HIDE_LATTICE, "sidb_size": 1.15}
+        elif technology == "mol_qca":
+            cells = apply_sim7_mol_library(layout)
+            count = cells.num_cells()
+        else:
+            cells = apply_qca_one_library(layout)
+            count = cells.num_cells()
 
-        if not layout:
-            return jsonify({"success": False, "error": "Layout not found."})
-
-        try:
-            cell_level_layout = apply_bestagon_library(hexagonalization(layout))
-        except (ValueError, OverflowError):
+        if preview and count > 10_000:
             return jsonify(
-                {
-                    "success": False,
-                    "error": "Bestagon needs a 2DDWave layout with supported gate types and orientations.",
-                }
+                success=False, error="Preview exceeds 10,000 cells. Use Export to save the full layout."
             ), 422
-
-        return _send_layout_file(cell_level_layout, write_sidb_layout_svg, "layout_sidb.svg", "image/svg+xml")
-
+        mimetype = "image/svg+xml" if file_format == "svg" else "application/octet-stream"
+        response = _send_layout_file(cells, writer, filename, mimetype, **options)
+        response.headers["X-Cell-Count"] = str(count)
+        return response
+    except (ValueError, OverflowError):
+        library = {"qca": "QCA ONE", "mol_qca": "SIM(7)", "sidb": "Bestagon"}[technology]
+        return jsonify(
+            success=False,
+            error=f"{library} cannot map this layout. Check gate types, orientations and clocking.",
+        ), 422
     except Exception:
         return _internal_error_response()
 

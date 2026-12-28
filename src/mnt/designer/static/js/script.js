@@ -298,7 +298,9 @@ endmodule
 
   function updateLayoutStatus() {
     $("#layout-size").text(layoutDimensions.x ? `${layoutDimensions.x} × ${layoutDimensions.y}` : "—");
-    $("#layout-gates").text(`${cy.nodes("[?hasGate]").length} occupied tiles`);
+    const occupied = cy.nodes("[?hasGate]").length;
+    $("#inspect-button").prop("disabled", !occupied);
+    $("#layout-gates").text(`${occupied} occupied tiles`);
     $("#canvas-empty").prop("hidden", cy.nodes().length > 0);
   }
 
@@ -2115,6 +2117,8 @@ endmodule
     });
   });
 
+  setupLayoutInspector(downloadLayout);
+
   // Export Layout
   async function downloadLayout(route, filename, options) {
     let objectUrl;
@@ -2147,6 +2151,9 @@ endmodule
     "export-fgl-layout-button": ["/export_layout", "layout.fgl"],
     "export-dot-layout-button": ["/export_dot_layout", "layout.dot"],
     "export-qca-layout-button": ["/export_qca_layout", "layout_qca.svg"],
+    "export-mol-qca-layout-button": ["/export_mol_qca_layout", "layout_mol_qca.svg"],
+    "export-qcadesigner-button": ["/export_qca_layout?format=qca", "layout_qca.qca"],
+    "export-siqad-button": ["/export_sidb_layout?format=sqd", "layout_sidb.sqd"],
     "export-sidb-layout-button": ["/export_sidb_layout", "layout_sidb.svg"],
   };
   $(Object.keys(exportFormats).map((id) => `#${id}`).join(",")).on("click", async function () {
