@@ -494,6 +494,56 @@ def test_import_verilog_and_safe_layout_edits(client):
     assert len(client.get("/get_layout").get_json()["gates"]) == 1
 
 
+@pytest.mark.parametrize("scheme", ["USE", "ESR", "RES", "2DDWave3"])
+def test_canvas_clocks_follow_native_layout_after_resize(client, scheme):
+    layout = designer.cartesian_gate_layout((2, 2), scheme)
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+    for width, height in ((2, 2), (9, 7)):
+        resized = post(client, "/create_layout", {"x": width, "y": height})
+        grid = client.get("/get_layout").get_json()["clocking"]
+        assert grid == resized["clocking"]
+        assert grid["count"] == layout.num_clocks()
+        for y in range(height):
+            row = grid["rows"][y % len(grid["rows"])]
+            for x in range(width):
+                assert row[x % len(row)] == layout.get_clock_number((x, y)) + 1
+
+
+def test_sparse_custom_clock_resize_cannot_allocate_an_unbounded_map(client):
+    layout = designer.cartesian_gate_layout((2, 2), "OPEN")
+    layout.assign_clock_number((0, 1), 2)
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+    assert client.post("/create_layout", json={"x": 1001, "y": 1000}).status_code == 422
+    assert client.get("/get_layout").get_json()["clocking"]["rows"][1][0] == 3
+
+
+@pytest.mark.parametrize("gate_type", ["bufc", "bufk"])
+def test_use_crossing_routes_west_after_import(client, gate_type):
+    layout = designer.cartesian_gate_layout((3, 3, 2), "USE")
+    layout.create_pi("east", (2, 1))
+    layout.create_pi("north", (1, 0))
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+    params = {
+        "first": {"position": {"x": 2, "y": 1}, "gate_type": "pi"},
+        "second": {"position": {"x": 1, "y": 0}, "gate_type": "pi"},
+    }
+    post(client, "/place_gate", {"x": 1, "y": 1, "gate_type": gate_type, "params": params})
+    fgl = client.get("/export_layout").data
+    imported = client.post("/import_layout", data={"file": (io.BytesIO(fgl), "use.fgl")}).get_json()
+    assert imported["clocking"]["name"] == "USE"
+    assert next(g["type"] for g in imported["gates"] if g["x"] == g["y"] == 1) == gate_type
+    source = {"first": {"position": {"x": 1, "y": 1}, "gate_type": gate_type}}
+    for x, y in ((0, 1), (1, 2)):
+        post(client, "/place_gate", {"x": x, "y": y, "gate_type": "po", "params": source})
+    restored = designer.layouts[session["session_id"]]
+    wire = restored.inputs(restored.find_object((0, 1)))[0]
+    assert restored.get_name(restored.inputs(wire)[0]) == ("east" if gate_type == "bufc" else "north")
+    assert post(client, "/check_design_rules")["errors"] == 0
+
+
 @pytest.mark.parametrize("gate_type", ["bufc", "bufk"])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("consumer", ["po", "and"])

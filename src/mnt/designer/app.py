@@ -214,6 +214,34 @@ def index():
     )
 
 
+def _repeating_clock(layout):
+    return layout.is_regularly_clocked() and layout.get_clocking_scheme_name() in {
+        "2DDWAVE",
+        "ROW",
+        "USE",
+        "RES",
+        "ESR",
+    }
+
+
+def _clock_map_too_large(layout, width, height):
+    # A sparse FGL can specify huge dimensions. Only non-repeating maps need a phase per tile.
+    return width * height > 1_000_000 and not _repeating_clock(layout)
+
+
+def _clock_grid(layout):
+    """Read one repeating period for regular Bench schemes, or all zones for custom clocking."""
+    name, count = layout.get_clocking_scheme_name(), layout.num_clocks()
+    width, height = layout.width(), layout.height()
+    if _repeating_clock(layout):
+        width, height = min(width, count), min(height, count)
+    return {
+        "name": name,
+        "count": count,
+        "rows": [[layout.get_clock_number((x, y)) + 1 for x in range(width)] for y in range(height)],
+    }
+
+
 @app.post("/create_layout", defaults={"reset": False})
 @app.post("/reset_layout", defaults={"reset": True})
 @_edits_layout
@@ -230,13 +258,17 @@ def create_layout(reset):
         if layout is None or reset:
             layouts[session_id] = cartesian_gate_layout(extent, "2DDWave", "Layout")
         else:
+            if _clock_map_too_large(layout, width, height):
+                return jsonify(success=False, error="The custom clock map exceeds one million tiles."), 422
             _, maximum = layout.bounding_box()
             if maximum is not None and (maximum.x >= width or maximum.y >= height):
                 return jsonify({"success": False, "error": "Layout dimensions would hide existing gates."}), 400
             if (layout.width(), layout.height()) == (width, height):
-                return jsonify(success=True, revision=_layout_revisions.get(session_id, "empty"))
+                return jsonify(
+                    success=True, revision=_layout_revisions.get(session_id, "empty"), clocking=_clock_grid(layout)
+                )
             layout.resize(extent)
-        return _layout_updated()
+        return _layout_updated(clocking=_clock_grid(layouts[session_id]))
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -261,28 +293,30 @@ def _gate_layer(layout, x, y):
     return 1 if layout.layers() > 1 and layout.is_empty_tile((x, y, 0)) else 0
 
 
-def _crossing_layer(layout, x, y, gate_type, *, east):
-    # Imported crossings can use either layer order. Follow existing outputs first.
+def _crossing_layer(layout, x, y, gate_type, *, horizontal):
+    """Find the layer feeding the requested output axis, even for west/north signals."""
     for z in (0, 1):
-        if layout.has_eastern_outgoing_signal((x, y, z)):
-            return z if east else 1 - z
-        if layout.has_southern_outgoing_signal((x, y, z)):
-            return 1 - z if east else z
-    from_west = east == (gate_type == "bufc")
+        wire = layout.find_object((x, y, z))
+        if wire is not None and (sinks := layout.sinks(wire)):
+            return z if (layout.get_tile(sinks[0].object).x != x) == horizontal else 1 - z
+    horizontal_input = horizontal == (gate_type == "bufc")
     for z in (0, 1):
-        if layout.has_western_incoming_signal((x, y, z)):
-            return z if from_west else 1 - z
-        if layout.has_northern_incoming_signal((x, y, z)):
-            return 1 - z if from_west else z
-    # In a newly placed crossing the upper wire faces east.
-    return int(east)
+        wire = layout.find_object((x, y, z))
+        if wire is not None and (inputs := _input_tiles(layout, wire)):
+            return z if (inputs[0].x != x) == horizontal_input else 1 - z
+    # In a newly placed crossing the upper wire has a horizontal output.
+    return int(horizontal)
+
+
+def _valid_step(layout, sx, sy, tx, ty):
+    return abs(tx - sx) + abs(ty - sy) == 1 and layout.is_outgoing_clocked((sx, sy), (tx, ty))
 
 
 def _source_object(layout, x, y, gate_type, target_x, target_y):
     if gate_type in ("bufc", "bufk"):
-        if (target_x - x, target_y - y) not in ((1, 0), (0, 1)):
+        if abs(target_x - x) + abs(target_y - y) != 1:
             return None
-        z = _crossing_layer(layout, x, y, gate_type, east=x < target_x)
+        z = _crossing_layer(layout, x, y, gate_type, horizontal=x != target_x)
     else:
         z = _gate_layer(layout, x, y)
     return layout.find_object((x, y, z))
@@ -343,9 +377,12 @@ def place_gate():
             if key not in params:
                 continue
             position = params[key]["position"]
-            source = _source_object(layout, int(position["x"]), int(position["y"]), params[key]["gate_type"], x, y)
+            sx, sy = int(position["x"]), int(position["y"])
+            source = _source_object(layout, sx, sy, params[key]["gate_type"], x, y)
             if error := _fanout_error(layout, source):
                 return jsonify({"success": False, "error": error})
+            if not _valid_step(layout, sx, sy, x, y):
+                return jsonify(success=False, error="Choose an adjacent input in the preceding clock phase.")
             if source in sources:
                 return jsonify({"success": False, "error": "Choose two different inputs."})
             sources.append(source)
@@ -361,10 +398,12 @@ def place_gate():
         elif gate_type in binary:
             binary[gate_type](*sources, (x, y))
         else:
+            first, second = map(layout.get_tile, sources)
+            if (first.x == x) == (second.x == x):
+                return jsonify(success=False, error="A crossing needs one horizontal and one vertical input.")
             if layout.layers() == 1:
                 layout.resize((layout.width(), layout.height(), 2))
-            first = layout.get_tile(sources[0])
-            upper_is_first = first.x < x if gate_type == "bufc" else first.y < y
+            upper_is_first = (first.x != x) == (gate_type == "bufc")
             lower, upper = reversed(sources) if upper_is_first else sources
             layout.create_buf(lower, (x, y, 0))
             layout.create_buf(upper, (x, y, 1))
@@ -425,20 +464,18 @@ def connect_gates():
         sx, sy = int(data["source_x"]), int(data["source_y"])
         tx, ty = int(data["target_x"]), int(data["target_y"])
         source_type, target_type = data["source_gate_type"], data["target_gate_type"]
-        if source_type in ("bufc", "bufk") or target_type in ("bufc", "bufk"):
-            if data["find_path"]:
-                return jsonify(
-                    {"success": False, "error": "Create a connected buffer next to the crossing before routing."}
-                )
-            if (tx - sx, ty - sy) not in ((1, 0), (0, 1)):
-                return jsonify({"success": False, "error": "Crossing connections must run east or south."})
+        crossing = source_type in ("bufc", "bufk") or target_type in ("bufc", "bufk")
+        if crossing and data["find_path"]:
+            return jsonify(success=False, error="Create a connected buffer next to the crossing before routing.")
+        if not data["find_path"] and not _valid_step(layout, sx, sy, tx, ty):
+            return jsonify(success=False, error="Choose an adjacent tile in the next clock phase.")
 
         source = _source_object(layout, sx, sy, source_type, tx, ty)
         if error := _fanout_error(layout, source):
             return jsonify({"success": False, "error": error})
         if target_type in ("bufc", "bufk"):
-            east = (sx < tx) == (target_type == "bufc")
-            tz = _crossing_layer(layout, tx, ty, target_type, east=east)
+            horizontal = (sx != tx) == (target_type == "bufc")
+            tz = _crossing_layer(layout, tx, ty, target_type, horizontal=horizontal)
         else:
             tz = _gate_layer(layout, tx, ty)
         target = layout.find_object((tx, ty, tz))
@@ -856,6 +893,9 @@ def import_layout():
             except fgl_parsing_error:
                 return jsonify({"success": False, "error": "Select a valid Cartesian FGL layout."}), 400
 
+        if _clock_map_too_large(layout, layout.width(), layout.height()):
+            return jsonify(success=False, error="The custom clock map exceeds one million tiles."), 422
+
         # Valid FGL can contain gates that the editor cannot render.
         try:
             return _store_layout(layout)
@@ -877,7 +917,13 @@ def get_layout(layout, revision):
 
         # Extract layout data
         layout_dimensions, gates = get_layout_information(layout)
-        return jsonify(success=True, revision=revision, layoutDimensions=layout_dimensions, gates=gates)
+        return jsonify(
+            success=True,
+            revision=revision,
+            layoutDimensions=layout_dimensions,
+            clocking=_clock_grid(layout),
+            gates=gates,
+        )
     except Exception:
         return _internal_error_response()
 
@@ -966,13 +1012,14 @@ def import_verilog_code():
 
 def _store_layout(layout, *, source=None, **details):
     dimensions, gates = get_layout_information(layout)
+    clocking = _clock_grid(layout)
     session_id = session["session_id"]
     with _state_lock:
         # Each successful save/import replaces the network, even in another tab.
         if source is not None and networks.get(session_id) is not source:
             return jsonify(success=False, error="Verilog changed during placement. Run placement again."), 409
         layouts[session_id] = layout
-    return _layout_updated(layoutDimensions=dimensions, gates=gates, **details)
+    return _layout_updated(layoutDimensions=dimensions, clocking=clocking, gates=gates, **details)
 
 
 @app.route("/apply_orthogonal", methods=["POST"])
@@ -1279,11 +1326,11 @@ def _crossing_type(layout, x, y):
             outgoing = layout.get_tile(sinks[0].object)
             return "bufc" if incoming[0].x == outgoing.x or incoming[0].y == outgoing.y else "bufk"
 
-    # Input-only crossings created here encode intent in their east-facing upper wire.
+    # Input-only crossings created here encode intent in their horizontal-output upper wire.
     for z in (1, 0):
         incoming = _input_tiles(layout, layout.find_object((x, y, z)))
         if incoming:
-            straight = incoming[0].x < x if z == 1 else incoming[0].y < y
+            straight = incoming[0].x != x if z == 1 else incoming[0].y != y
             return "bufc" if straight else "bufk"
     return "bufk"
 

@@ -234,9 +234,14 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
     },
   };
   rendering.cy = { getElementById: (id) => ({ position: () => id === "left" ? { x: 0, y: 60 } : { x: 60, y: 120 } }) };
-  const image = (type, orientation) => `data:image/svg+xml;utf8,${encodeURIComponent(rendering.createTileNumberSVG(1, type, orientation))}`;
+  const image = (type, ...routes) => `data:image/svg+xml;utf8,${encodeURIComponent(rendering.createTileNumberSVG(1, type, ...routes))}`;
   rendering.updateGateLabel(node);
-  assert.equal(data.image, image("buf", "LeftToBottom"));
+  assert.equal(data.image, image("buf", [[-1, 0]], [[0, 1]]));
+  assert.match(decodeURIComponent(data.image), /rotate\(90 /);
+  rendering.cy.getElementById = (id) => ({ position: () => id === "left" ? { x: 120, y: 60 } : { x: 60, y: 0 } });
+  rendering.updateGateLabel(node);
+  assert.match(decodeURIComponent(data.image), /M90 49 L49 49/);
+  assert.match(decodeURIComponent(data.image), /rotate\(-90 /);
   assert.equal(data.backgroundColor, "palegoldenrod");
   assert.equal(data.label, "");
   data.gateType = "";

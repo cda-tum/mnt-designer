@@ -126,6 +126,11 @@ SiQAD (`.sqd`) files are available from either menu.
 
 ## FGL compatibility
 
+The canvas uses the clock phases from the imported layout. The legend shows the active scheme, and arrows
+follow the signal direction even when a wire runs north or west. Resizing keeps the scheme. Reset starts
+a new 2DDWave layout. Custom clock maps that need a separate phase for every tile are limited to one million
+tiles. This limit does not apply to the repeating 2DDWave, USE, ESR, RES and ROW schemes.
+
 Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design
 rules before exporting. If a legacy layout has upper wires above empty tiles, Designer offers to move those wires
 to the ground layer in the exported copy. Open new exports with fiction 0.9.0 or later.
