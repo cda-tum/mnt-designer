@@ -60,6 +60,12 @@ function setupLayoutInspector(downloadLayout, canvasRevision) {
     find(".layout-report").hidden = false;
   }
 
+  function disable(button, disabled) {
+    // Bootstrap handles Escape inside the dialog. Disabling the focused button moves focus to the page.
+    if (disabled && document.activeElement === button) modal.focus({ preventScroll: true });
+    button.disabled = disabled;
+  }
+
   function zoom(next) {
     const { clientWidth, clientHeight, scrollLeft, scrollTop } = viewport;
     const ratio = next / scale;
@@ -67,8 +73,9 @@ function setupLayoutInspector(downloadLayout, canvasRevision) {
     image.style.width = image.style.height = scale * 100 + "%";
     viewport.scrollLeft = (scrollLeft + clientWidth / 2) * ratio - clientWidth / 2;
     viewport.scrollTop = (scrollTop + clientHeight / 2) * ratio - clientHeight / 2;
-    find("#cell-in").disabled = image.hidden || scale === 8;
-    find("#cell-out").disabled = find("#cell-fit").disabled = image.hidden || scale === 1;
+    disable(find("#cell-in"), image.hidden || scale === 8);
+    disable(find("#cell-out"), image.hidden || scale === 1);
+    disable(find("#cell-fit"), image.hidden || scale === 1);
     find("#cell-fit").textContent = scale === 1 ? "Fit" : scale + "× · Fit";
   }
   find("#cell-out").onclick = () => zoom(scale / 2);
@@ -118,7 +125,7 @@ function setupLayoutInspector(downloadLayout, canvasRevision) {
       if (format) {
         native.textContent = "Save ." + format;
         native.onclick = async () => {
-          native.disabled = true;
+          disable(native, true);
           try {
             await downloadLayout(route + "?format=" + format, "layout_" + technology + "." + format, { signal, headers });
           } catch (error) {

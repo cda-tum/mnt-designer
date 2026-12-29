@@ -53,8 +53,16 @@ def test_import_edit_and_export(page, live_url):
     assert layout.find(".//gate") is not None
     page.locator("#inspect-button").click()
     expect(page.locator("#cell-count")).to_contain_text("QCA ONE")
+    with page.expect_download() as native:
+        page.locator("#cell-native").click()
+    assert native.value.suggested_filename == "layout_qca.qca"
+    page.keyboard.press("Escape")
+    expect(page.locator("#inspectorModal")).to_be_hidden()
+    page.locator("#inspect-button").click()
     page.get_by_role("button", name="Molecular QCA", exact=True).click()
     expect(page.locator("#cell-count")).to_contain_text("SIM(7)")
+    page.locator("#cell-in").click()
+    page.locator("#cell-fit").click()
     page.keyboard.press("Escape")
     expect(page.locator("#inspectorModal")).to_be_hidden()
     # Simulate another tab replacing the layout while this canvas still shows the original.
