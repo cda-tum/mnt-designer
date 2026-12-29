@@ -999,7 +999,9 @@ endmodule
     $("#refine-label").text(canRefine ? "Refine" : "Refine · Requires 2DDWave");
     const legend = document.querySelector(".clock-legend");
     legend.querySelector(".legend-label").textContent = name === "2DDWAVE" ? "2DDWave" : name;
-    legend.querySelectorAll(".clock-phase").forEach((el, i) => el.classList.toggle("d-none", i >= count));
+    document.querySelectorAll(".clock-legend").forEach((key) => {
+      key.querySelectorAll(".clock-phase").forEach((el, i) => el.classList.toggle("d-none", i >= count));
+    });
 
     // Remove cropped tiles together to avoid rebuilding the element pool per tile.
     cy.remove(cy.nodes().filter((node) => node.data("x") >= newX || node.data("y") >= newY));
@@ -2081,7 +2083,8 @@ endmodule
 
   // Handle File Selection and upload it
   $("#import-file-input").on("change", function () {
-    const file = this.files[0]; // Get the selected file
+    const file = this.files[0];
+    this.value = ""; // Selecting the same FGL after a reset must trigger another import.
     if (file) {
       const formData = new FormData();
       // Append the file with the key 'file' (as expected by the backend)

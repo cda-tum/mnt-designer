@@ -540,6 +540,27 @@ def test_refinement_rejects_other_clocking_without_replacing_canvas(client):
         assert client.get("/get_layout").get_json() == original
 
 
+def test_custom_clocking_with_2ddwave_name_cannot_use_2ddwave_tools(client, tmp_path):
+    layout = designer.cartesian_gate_layout((3, 1), "2DDWave")
+    layout.assign_clock_number((0, 0), 2)
+    layout.assign_clock_number((2, 0), 0)
+    wire = layout.create_buf(layout.create_pi("a", (2, 0)), (1, 0))
+    layout.create_po(wire, "y", (0, 0))
+    path = tmp_path / "custom.fgl"
+    designer.write_fgl_layout(layout, str(path))
+    with path.open("rb") as fgl:
+        imported = client.post("/import_layout", data={"file": (fgl, path.name)}).get_json()
+    assert imported["clocking"]["name"] == "2DDWAVE (custom)"
+    assert imported["clocking"]["rows"] == [[3, 2, 1]]
+    assert post(client, "/check_design_rules")["errors"] == 0
+    assert client.get("/layout_report").get_json()["clocking"] == imported["clocking"]["name"]
+    assert client.get("/export_qca_layout?preview=1").status_code == 200
+    assert client.get("/export_sidb_layout?preview=1").status_code == 422
+    assert client.post("/design_sidb_layout", json={}).status_code == 422
+    for route in ("/apply_optimization", "/apply_wiring_reduction"):
+        assert "2DDWave" in post(client, route, {"timeout": 1000}, success=False)["error"]
+
+
 def test_sparse_custom_clock_resize_cannot_allocate_an_unbounded_map(client):
     layout = designer.cartesian_gate_layout((2, 2), "OPEN")
     layout.assign_clock_number((0, 1), 2)
@@ -572,6 +593,15 @@ def test_use_crossing_routes_west_after_import(client, gate_type):
     wire = restored.inputs(restored.find_object((0, 1)))[0]
     assert restored.get_name(restored.inputs(wire)[0]) == ("east" if gate_type == "bufc" else "north")
     assert post(client, "/check_design_rules")["errors"] == 0
+
+    # A moved crossing has no connections left to infer its routing from on reload.
+    post(
+        client,
+        "/move_gate",
+        {"source_x": 1, "source_y": 1, "source_gate_type": gate_type, "target_x": 2, "target_y": 2},
+    )
+    gates = client.get("/get_layout").get_json()["gates"]
+    assert next(g["type"] for g in gates if g["x"] == g["y"] == 2) == gate_type
 
 
 @pytest.mark.parametrize("gate_type", ["bufc", "bufk"])
