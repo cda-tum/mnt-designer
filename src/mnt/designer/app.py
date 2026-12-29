@@ -197,24 +197,17 @@ def create_layout(reset):
         return _internal_error_response()
 
 
+def _store_source(code, network):
+    session_id = session["session_id"]
+    with _state_lock:
+        networks[session_id] = network
+        verilogs[session_id] = code
+
+
 @app.route("/reset_editor", methods=["POST"])
 def reset_editor():
-    try:
-        session_id = session.get("session_id")
-        if not session_id:
-            return jsonify({"success": False, "error": "Session ID not found."}), 400
-
-        # Define the default Verilog code
-        default_verilog_code = ""
-
-        # Reset the editor's code to the default
-        verilogs[session_id] = default_verilog_code
-        networks[session_id] = None
-
-        return jsonify({"success": True, "code": default_verilog_code}), 200
-
-    except Exception:
-        return _internal_error_response(), 500
+    _store_source("", None)
+    return jsonify(success=True, code="")
 
 
 def _gate_layer(layout, x, y):
@@ -841,12 +834,7 @@ def save_verilog_code():
         data = request.json
         code = data.get("code", "")
 
-        network = _read_verilog(code)
-
-        session_id = session["session_id"]
-        networks[session_id] = network
-        verilogs[session_id] = code
-
+        _store_source(code, _read_verilog(code))
         return jsonify({"success": True})
     except RequestEntityTooLarge:
         raise
@@ -865,12 +853,7 @@ def import_verilog_code():
         # Read the file content
         code = uploaded_file.read().decode("utf-8")
 
-        network = _read_verilog(code)
-
-        # Store the network in the session
-        session_id = session["session_id"]
-        networks[session_id] = network
-        verilogs[session_id] = code
+        _store_source(code, _read_verilog(code))
 
         # Return the code to be displayed in the editor
         return jsonify({"success": True, "code": code})
@@ -881,9 +864,14 @@ def import_verilog_code():
         return _internal_error_response()
 
 
-def _store_layout(layout, **details):
+def _store_layout(layout, *, source=None, **details):
     dimensions, gates = get_layout_information(layout)
-    layouts[session["session_id"]] = layout
+    session_id = session["session_id"]
+    with _state_lock:
+        # Each successful save/import replaces the network, even in another tab.
+        if source is not None and networks.get(session_id) is not source:
+            return jsonify(success=False, error="Verilog changed during placement. Run placement again."), 409
+        layouts[session_id] = layout
     return jsonify(success=True, layoutDimensions=dimensions, gates=gates, **details)
 
 
@@ -926,7 +914,7 @@ def apply_orthogonal(on_progress):
 
         layout = orthogonal(network, on_progress=on_progress)
 
-        return _store_layout(layout)
+        return _store_layout(layout, source=network)
     except Exception:
         return _internal_error_response()
 
@@ -940,7 +928,7 @@ def apply_plane(on_progress):
         return jsonify(success=False, error="Save or import Verilog first.")
     try:
         layout, _ = plane.design_plane(network, on_progress=on_progress)
-        return _store_layout(layout, duplicateInputs=layout.num_pis() - network.num_pis())
+        return _store_layout(layout, source=network, duplicateInputs=layout.num_pis() - network.num_pis())
     except plane.PlaneError as error:
         return jsonify(success=False, error=error.user_message)
     except (ValueError, RuntimeError):
@@ -1001,7 +989,7 @@ def apply_gold(on_progress):
             enable_multithreading=bool(data.get("enable_multithreading")),
         )
         if layout:
-            return _store_layout(layout)
+            return _store_layout(layout, source=network)
         return jsonify(success=False, error="No layout found with the specified parameters.")
     except RequestEntityTooLarge:
         raise
@@ -1079,7 +1067,7 @@ def apply_exact(on_progress):
             **options,
         )
         if layout:
-            return _store_layout(layout)
+            return _store_layout(layout, source=network)
         return jsonify(success=False, error="No layout found with the specified parameters.")
     except RequestEntityTooLarge:
         raise
