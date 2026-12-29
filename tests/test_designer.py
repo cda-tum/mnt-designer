@@ -146,6 +146,25 @@ def test_design_workflow(placed):
     assert post(placed, "/check_equivalence")["equivalence"] in {"STRONG", "WEAK"}
 
 
+@pytest.mark.parametrize(
+    "inputs,logic,message",
+    [
+        ("a", "assign y = 1'b0;", "constant or unconnected output y"),
+        ("a", "assign y = a & 1'b1;", "constant gate inputs"),
+        ("a,b", "wire t; assign t = a & 1'b1; assign y = t | b;", "constant gate inputs"),
+        ("a,b,c", "assign y = a & b;", "unused input c"),
+        ("a,b,c", "assign y = (a & b) | (a & c) | (b & c);", "at most two inputs"),
+    ],
+)
+def test_unsupported_placement_preserves_layout(placed, inputs, logic, message):
+    original = placed.get("/get_layout").get_json()
+    code = f"module top({inputs},y); input {inputs}; output y; {logic} endmodule"
+    post(placed, "/save_verilog_code", {"code": code})
+    for route in ("/apply_orthogonal", "/apply_gold", "/apply_exact", "/apply_plane"):
+        assert message in post(placed, route, success=False)["error"]
+        assert placed.get("/get_layout").get_json() == original
+
+
 def test_exports_and_fgl_roundtrip(placed, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     original = placed.get("/get_layout").get_json()

@@ -917,9 +917,39 @@ def _store_layout(layout, *, source=None, **details):
     with _state_lock:
         # Each successful save/import replaces the network, even in another tab.
         if source is not None and sources[session_id].network is not source:
-            return jsonify(success=False, error="Verilog changed during placement. Run placement again."), 409
+            return jsonify(
+                success=False, error="Verilog changed during placement. Reload the page before trying again."
+            ), 409
         layouts[session_id] = layout
     return jsonify(success=True, layoutDimensions=dimensions, gates=gates, **details)
+
+
+def _placement_error(network, max_nodes):
+    if network.size() > max_nodes:
+        return f"Network size exceeds {max_nodes} nodes."
+    if not network.num_pos():
+        return "Placement requires at least one primary output."
+
+    outputs = network.pos()
+    for index, output in enumerate(outputs):
+        if network.is_constant(output):
+            return f"Cannot place constant or unconnected output {network.get_output_name(index)}."
+
+    # pyfiction returns the output drivers directly. Check every gate, including internal ones.
+    connected = set(outputs)
+    for gate in network.gates():
+        inputs = network.fanins(gate)
+        if any(network.is_constant(source) for source in inputs):
+            return "Simplify constant gate inputs before placement."
+        if len(inputs) > 2:
+            return "Use gates with at most two inputs for placement."
+        connected.update(inputs)
+
+    for pin in network.pis():
+        if pin not in connected:
+            name = network.get_name(pin) if network.has_name(pin) else str(pin)
+            return f"Connect or remove unused input {name} before placement."
+    return None
 
 
 @app.route("/apply_orthogonal", methods=["POST"])
@@ -936,27 +966,8 @@ def apply_orthogonal(on_progress, network):
                 }
             )
 
-        if network.size() < 3:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network size is less than 3, indicating that not gates are present.",
-                }
-            )
-
-        if network.size() > 500:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network size exceeds 500 nodes and the resulting layout can not be rendered.",
-                }
-            )
-
-        for index, output in enumerate(network.pos()):
-            if network.is_constant(output):
-                return jsonify(
-                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
-                )
+        if error := _placement_error(network, 500):
+            return jsonify(success=False, error=error)
 
         layout = orthogonal(network, on_progress=on_progress)
 
@@ -973,6 +984,8 @@ def apply_plane(on_progress, network):
     if not network:
         return jsonify(success=False, error="Save or import Verilog first.")
     try:
+        if error := _placement_error(network, 150):
+            return jsonify(success=False, error=error)
         layout, _ = plane.design_plane(network, on_progress=on_progress)
         return _store_layout(layout, source=network, duplicateInputs=layout.num_pis() - network.num_pis())
     except plane.PlaneError as error:
@@ -997,22 +1010,8 @@ def apply_gold(on_progress, network):
                 }
             )
 
-        if network.size() < 3:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network is empty.",
-                }
-            )
-
-        if network.size() > 150:
-            return jsonify({"success": False, "error": "Network size exceeds 150 nodes."})
-
-        for index, output in enumerate(network.pos()):
-            if network.is_constant(output):
-                return jsonify(
-                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
-                )
+        if error := _placement_error(network, 150):
+            return jsonify(success=False, error=error)
 
         data = request.json
         mode = data.get("mode")
@@ -1056,22 +1055,8 @@ def apply_exact(on_progress, network):
                 }
             )
 
-        if network.size() < 3:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": "Network is empty.",
-                }
-            )
-
-        if network.size() > 30:
-            return jsonify({"success": False, "error": "Network size exceeds 30 nodes."})
-
-        for index, output in enumerate(network.pos()):
-            if network.is_constant(output):
-                return jsonify(
-                    {"success": False, "error": f"Network has an unconnected PO: {network.get_output_name(index)}."}
-                )
+        if error := _placement_error(network, 30):
+            return jsonify(success=False, error=error)
 
         if exact is None:
             return jsonify(
