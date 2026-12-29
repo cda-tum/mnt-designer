@@ -119,3 +119,23 @@ def test_progress_is_visible_only_to_its_session_while_running(client, monkeypat
             resume.set()
         assert future.result().get_json()["success"]
     assert client.get(path).get_json() == {}
+
+
+def test_new_source_discards_stale_placement(client, monkeypatch):
+    post(client, "/save_verilog_code", {"code": VERILOG})
+    post(client, "/create_layout", {"x": 6, "y": 5})
+    original = client.get("/get_layout").get_json()
+    other = designer.app.test_client()
+    other.set_cookie("session", client.get_cookie("session").value)
+    other.environ_base["HTTP_X_CSRF_TOKEN"] = client.environ_base["HTTP_X_CSRF_TOKEN"]
+    orthogonal = designer.orthogonal
+
+    def change_source(network, **kwargs):
+        post(other, "/save_verilog_code", {"code": VERILOG.replace("&", "|")})
+        return orthogonal(network, **kwargs)
+
+    monkeypatch.setattr(designer, "orthogonal", change_source)
+    response = client.post("/apply_orthogonal", json={})
+    assert response.status_code == 409
+    assert "Verilog changed" in response.get_json()["error"]
+    assert client.get("/get_layout").get_json() == original

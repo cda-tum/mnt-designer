@@ -172,6 +172,45 @@ def test_exports_and_fgl_roundtrip(placed, tmp_path, monkeypatch):
     assert placed.get("/get_layout").get_json() == original | {"revision": imported.get_json()["revision"]}
 
 
+def test_unsupported_fgl_gate_preserves_layout(placed, tmp_path):
+    original = placed.get("/get_layout").get_json()
+    layout = designer.cartesian_gate_layout((3, 2), "2DDWave")
+    a = layout.create_pi("a", (0, 1))
+    b = layout.create_pi("b", (1, 0))
+    layout.create_po(layout.create_lt(a, b, (1, 1)), "y", (2, 1))
+    path = tmp_path / "lt.fgl"
+    designer.write_fgl_layout(layout, str(path))
+
+    result = placed.post("/import_layout", data={"file": (io.BytesIO(path.read_bytes()), path.name)})
+    assert result.status_code == 422 and "cannot display" in result.get_json()["error"]
+    assert placed.get("/get_layout").get_json() == original
+
+
+def test_fgl_roundtrip_near_request_limit(client, monkeypatch):
+    layout = designer.cartesian_gate_layout((20, 1), "2DDWave")
+    signal = layout.create_pi("a > <  &\n", (0, 0))
+    for x in range(1, 19):
+        signal = layout.create_buf(signal, (x, 0))
+    layout.create_po(signal, "y", (19, 0))
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+    original = client.get("/get_layout").get_json()
+    size = len(client.get("/export_layout").data)
+
+    # Raw XML would fit by itself, but a multipart request would exceed this cap.
+    monkeypatch.setitem(designer.app.config, "MAX_CONTENT_LENGTH", size)
+    compact = client.get("/export_layout")
+    assert len(compact.data) < size and "X-Designer-Reimport" not in compact.headers
+    imported = client.post("/import_layout", data={"file": (io.BytesIO(compact.data), "layout.fgl")})
+    assert imported.get_json()["gates"] == original["gates"]
+    assert imported.get_json()["layoutDimensions"] == original["layoutDimensions"]
+
+    monkeypatch.setitem(designer.app.config, "MAX_CONTENT_LENGTH", len(compact.data))
+    warned = client.get("/export_layout")
+    assert warned.headers["X-Designer-Reimport"] == "too-large"
+    assert warned.status_code == 200 and warned.data
+
+
 @pytest.mark.parametrize("export_format", ["svg", "sqd"])
 def test_sidb_circuit_design_exports_snapshot(placed, export_format):
     # Exercise real native AND design without repeatedly searching for routing gates.

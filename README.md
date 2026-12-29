@@ -134,6 +134,9 @@ When PLANE duplicates inputs, Designer marks the FGL layout name with `[PLANE co
 ties the numbered copies together only if this marker and the complete set of input names match. Keep both when
 editing an exported file.
 
+Designer removes indentation from FGL exports near the 5 MiB upload limit. If the file may still be too large
+to reopen in Designer, you will see a warning before downloading it.
+
 ## SiDB gate design
 
 The standard installation includes SiDB gate design and shared search timeouts.
