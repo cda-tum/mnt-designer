@@ -32,7 +32,7 @@ EXPORTS = {
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setitem(designer.app.config, "TESTING", True)
-    for name in ("layouts", "networks", "verilogs"):
+    for name in ("layouts", "sources"):
         monkeypatch.setattr(designer, name, {})
     with designer.app.test_client() as client:
         authorize(client)
@@ -116,7 +116,7 @@ def test_unexpected_errors_are_logged_without_leaking(client, monkeypatch, caplo
         def get(_key):
             raise RuntimeError(detail)
 
-    monkeypatch.setattr(designer, "verilogs", FailingStore())
+    monkeypatch.setattr(designer, "sources", FailingStore())
     with caplog.at_level("ERROR", logger=designer.app.logger.name):
         response = client.get("/get_verilog_code")
 
@@ -147,6 +147,25 @@ def test_design_workflow(placed):
     )
     assert optimized["gates"]
     assert post(placed, "/check_equivalence")["equivalence"] in {"STRONG", "WEAK"}
+
+
+@pytest.mark.parametrize(
+    "inputs,logic,message",
+    [
+        ("a", "assign y = 1'b0;", "constant or unconnected output y"),
+        ("a", "assign y = a & 1'b1;", "constant gate inputs"),
+        ("a,b", "wire t; assign t = a & 1'b1; assign y = t | b;", "constant gate inputs"),
+        ("a,b,c", "assign y = a & b;", "unused input c"),
+        ("a,b,c", "assign y = (a & b) | (a & c) | (b & c);", "at most two inputs"),
+    ],
+)
+def test_unsupported_placement_preserves_layout(placed, inputs, logic, message):
+    original = placed.get("/get_layout").get_json()
+    code = f"module top({inputs},y); input {inputs}; output y; {logic} endmodule"
+    post(placed, "/save_verilog_code", {"code": code})
+    for route in ("/apply_orthogonal", "/apply_gold", "/apply_exact", "/apply_plane"):
+        assert message in post(placed, route, success=False)["error"]
+        assert placed.get("/get_layout").get_json() == original
 
 
 def test_exports_and_fgl_roundtrip(placed, tmp_path, monkeypatch):
@@ -470,7 +489,7 @@ def test_oversized_uploads_rejected_before_parsing(placed, monkeypatch, route, e
 
 def test_import_verilog_and_safe_layout_edits(client):
     imported = client.post("/import_verilog_code", data={"file": (io.BytesIO(VERILOG.encode()), "example.v")})
-    assert imported.get_json() == {"success": True, "code": VERILOG}
+    assert imported.get_json()["success"] and imported.get_json()["code"] == VERILOG
     post(client, "/create_layout", {"x": 3, "y": 3})
     for x, y in ((0, 0), (2, 2)):
         post(client, "/place_gate", {"x": x, "y": y, "gate_type": "pi", "params": {}})
