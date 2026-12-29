@@ -326,7 +326,7 @@ endmodule
       createGridNodes(layoutDimensions.x, layoutDimensions.y, clocking);
 
       gates.forEach((gate) => {
-        placeGateLocally(gate.x, gate.y, gate.type, gate.name);
+        placeGateLocally(gate);
         gate.connections.forEach((conn) => {
           cy.add({
             group: "edges",
@@ -1043,7 +1043,7 @@ endmodule
     updateLayoutStatus();
   }
 
-  function createTileNumberSVG(number, gateType, inputs = [], outputs = []) {
+  function createTileNumberSVG(number, gateType, inputs = [], outputs = [], routes = []) {
     const textColor = gateType || number <= 2 ? "#000000" : "#ffffff";
 
     // Base SVG template
@@ -1064,16 +1064,21 @@ endmodule
     const wire = (path) => `<path d="${path}" fill="none" stroke="black" stroke-width="3"/>`;
     let content = "";
     if (gateType === "bufc" || gateType === "bufk") {
-      // For a partially connected crossing infer the missing ends from its other axis.
-      const direction = (axis) =>
-        outputs.find((v) => v[axis])?.[axis] || -(inputs.find((v) => v[axis])?.[axis] || -1);
-      const horizontal = [direction(0), 0];
-      const vertical = [0, direction(1)];
       const turned = gateType === "bufk";
-      const routes = turned ? [[vertical, horizontal], [horizontal, vertical]] : [[horizontal, horizontal], [vertical, vertical]];
+      // Opposite inputs need the native per-layer pairing. With one input per
+      // axis, the crossing type alone determines how the two paths connect.
+      if (!routes.length) {
+        const direction = (axis) =>
+          outputs.find((v) => v[axis])?.[axis] || -(inputs.find((v) => v[axis])?.[axis] || -1);
+        const x = direction(0), y = direction(1);
+        routes = [
+          [[-x, 0], turned ? [0, y] : [x, 0]],
+          [[0, -y], turned ? [x, 0] : [0, y]],
+        ];
+      }
       const bend = turned ? "Q49 49" : "L";
       for (const [input, output] of routes) {
-        content += wire(`M${point(input, -41)} ${bend} ${point(output, 30)}`) + tip(output);
+        content += wire(`M${point(input, 41)} ${bend} ${point(output, 30)}`) + tip(output);
       }
     } else if (gateType === "buf" || gateType === "fanout") {
       for (const v of inputs) content += wire(`M${point(v, 41)} L49 49`);
@@ -1415,6 +1420,7 @@ endmodule
             node.data("label", `${gateType.toUpperCase()}`);
             node.data("gateType", `${gateType.toUpperCase()}`);
             node.data("hasGate", true);
+            node.data("routes", data.routes);
 
             if (data.updateFirstBufToFanout) {
               const nodeNode = cy.getElementById(
@@ -1516,7 +1522,7 @@ endmodule
     }
     node.data({
       backgroundColor: gateColor,
-      image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber, gateType, inputs, outputs))}`,
+      image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber, gateType, inputs, outputs, node.data("routes")))}`,
     });
   }
 
@@ -1805,6 +1811,7 @@ endmodule
           selectedNode.data("label", `${selectedSourceNode.data("label")}`);
           selectedNode.data("gateType", `${sourceGateType.toUpperCase()}`);
           selectedNode.data("hasGate", true);
+          selectedNode.data("routes", data.routes);
 
           // Reset node label and style
           selectedSourceNode.data("label", "");
@@ -2180,8 +2187,9 @@ endmodule
     });
   }
 
-  function placeGateLocally(x, y, gateType, name) {
+  function placeGateLocally({ x, y, type: gateType, name, routes }) {
     const node = cy.getElementById(`node-${x}-${y}`);
+    if (routes) node.data("routes", routes);
     if (gateType === "pi" || gateType === "po") {
       node.data("label", `${name}`);
     }

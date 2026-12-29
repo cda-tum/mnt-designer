@@ -570,6 +570,50 @@ def test_sparse_custom_clock_resize_cannot_allocate_an_unbounded_map(client):
     assert client.get("/get_layout").get_json()["clocking"]["rows"][1][0] == 3
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cfe_crossing_keeps_both_turns_after_reconnecting(client, tmp_path, reverse):
+    layout = designer.cartesian_gate_layout((3, 3, 2), "CFE")
+    for layer in (0, 1):
+        wire = layout.create_buf(layout.create_pi(f"in{layer}", (1, 2 * layer)), (1, 1, layer))
+        layout.create_po(wire, f"out{layer}", (2 * (1 - layer if reverse else layer), 1))
+    path = tmp_path / "cfe.fgl"
+    designer.write_fgl_layout(layout, str(path))
+    with path.open("rb") as file:
+        imported = client.post("/import_layout", data={"file": (file, path.name)}).get_json()
+
+    def routes(result):
+        return next(g["routes"] for g in result["gates"] if g["type"] == "bufk")
+
+    dx = 1 if reverse else -1
+    assert routes(imported) == [[[0, -1], [dx, 0]], [[0, 1], [-dx, 0]]]
+    # Remove and restore both outputs in reverse order. No remaining sink can tell
+    # the editor which layer should turn east when the first output is reattached.
+    for x in (0, 2):
+        post(client, "/move_gate", dict(source_x=x, source_y=1, source_gate_type="po", target_x=0, target_y=x))
+    # The east port can temporarily lie outside the canvas while disconnected.
+    post(client, "/create_layout", {"x": 2, "y": 3})
+    assert routes(client.get("/get_layout").get_json()) == routes(imported)
+    post(client, "/create_layout", {"x": 3, "y": 3})
+    for x in (2, 0):
+        post(client, "/move_gate", dict(source_x=0, source_y=x, source_gate_type="po", target_x=x, target_y=1))
+        post(
+            client,
+            "/connect_gates",
+            dict(
+                source_x=1,
+                source_y=1,
+                source_gate_type="bufk",
+                target_x=x,
+                target_y=1,
+                target_gate_type="po",
+                find_path=False,
+            ),
+        )
+    assert post(client, "/check_design_rules")["errors"] == 0
+    restored = client.post("/import_layout", data={"file": (io.BytesIO(client.get("/export_layout").data), path.name)})
+    assert restored.get_json()["gates"] == imported["gates"]
+
+
 @pytest.mark.parametrize("gate_type", ["bufc", "bufk"])
 def test_use_crossing_routes_west_after_import(client, gate_type):
     layout = designer.cartesian_gate_layout((3, 3, 2), "USE")

@@ -246,6 +246,15 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
   assert.match(decodeURIComponent(data.image), /rotate\(-90 /);
   assert.equal(data.backgroundColor, "palegoldenrod");
   assert.equal(data.label, "");
+  // CFE can have two horizontal outputs. Each native wire must turn toward its own sink.
+  data.gateType = "BUFK";
+  data.routes = [[[0, -1], [-1, 0]], [[0, 1], [1, 0]]];
+  rendering.updateGateLabel(node);
+  const cfe = decodeURIComponent(data.image);
+  assert.match(cfe, /M49 8 Q49 49 19 49/);
+  assert.match(cfe, /M49 90 Q49 49 79 49/);
+  assert.match(cfe, /rotate\(180 /);
+  assert.match(cfe, /rotate\(0 /);
   data.gateType = "";
   rendering.updateGateLabel(node);
   assert.equal(data.image, image(""), "cleared tiles must lose the wire image");
