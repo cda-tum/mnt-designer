@@ -985,6 +985,9 @@ endmodule
 
   function createGridNodes(newX, newY, { name, count, rows }) {
     phaseCount = count;
+    const canRefine = name === "2DDWAVE";
+    $("#optimization-button, #wiring-button").prop("disabled", !canRefine);
+    $("#refine-label").text(canRefine ? "Refine" : "Refine · Requires 2DDWave");
     const legend = document.querySelector(".clock-legend");
     legend.querySelector(".legend-label").textContent = name === "2DDWAVE" ? "2DDWave" : name;
     legend.querySelectorAll(".clock-phase").forEach((el, i) => el.classList.toggle("d-none", i >= count));

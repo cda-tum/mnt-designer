@@ -1256,6 +1256,8 @@ def apply_exact(on_progress):
 def _refinement_error(layout):
     if not layout:
         return "Create or import a layout first."
+    if not layout.is_clocking_scheme("2DDWAVE"):
+        return "Optimization and wire reduction require 2DDWave clocking."
     _, errors = gate_level_drvs(layout)
     if errors:
         return f"Fix the {errors} design rule {'error' if errors == 1 else 'errors'} before refining this layout."

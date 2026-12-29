@@ -510,6 +510,17 @@ def test_canvas_clocks_follow_native_layout_after_resize(client, scheme):
                 assert row[x % len(row)] == layout.get_clock_number((x, y)) + 1
 
 
+def test_refinement_rejects_other_clocking_without_replacing_canvas(client):
+    layout = designer.cartesian_gate_layout((3, 3), "USE")
+    layout.create_po(layout.create_pi("a", (0, 0)), "y", (1, 0))
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+    original = client.get("/get_layout").get_json()
+    for route in ("/apply_optimization", "/apply_wiring_reduction"):
+        assert "2DDWave" in post(client, route, {"timeout": 1000}, success=False)["error"]
+        assert client.get("/get_layout").get_json() == original
+
+
 def test_sparse_custom_clock_resize_cannot_allocate_an_unbounded_map(client):
     layout = designer.cartesian_gate_layout((2, 2), "OPEN")
     layout.assign_clock_number((0, 1), 2)
