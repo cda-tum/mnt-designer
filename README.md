@@ -96,6 +96,9 @@ Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing 
 rules before exporting. If a legacy layout has upper wires above empty tiles, Designer offers to move those wires
 to the ground layer in the exported copy. Open new exports with fiction 0.9.0 or later.
 
+Designer removes indentation from FGL exports near the 5 MiB upload limit. If the file may still be too large
+to reopen in Designer, you will see a warning before downloading it.
+
 ## SiDB gate design
 
 The standard installation includes SiDB gate design and shared search timeouts.
