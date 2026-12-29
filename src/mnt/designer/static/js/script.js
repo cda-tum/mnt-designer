@@ -1,8 +1,10 @@
 $(document).ready(() => {
   const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+  let canvasRevision = "empty";
   $.ajaxPrefilter((options, _original, xhr) => {
     if (!options.crossDomain && options.type.toUpperCase() === "POST") {
       xhr.setRequestHeader("X-CSRF-Token", csrfToken);
+      xhr.setRequestHeader("X-Layout-Revision", canvasRevision);
     }
   });
   // Do not let Ace retry a blocked startup module through its unchecked lazy loader.
@@ -310,7 +312,7 @@ endmodule
   // Load the editor from the backend
   loadEditor();
 
-  function updateLayout(layoutDimensions, gates) {
+  function updateLayout({ layoutDimensions, gates, revision }) {
     cancelPlacement(false);
     // Apply styles once, after all gates and connections are in place.
     cy.batch(() => {
@@ -335,6 +337,7 @@ endmodule
       cy.nodes("[?hasGate]").forEach(updateGateLabel);
     });
 
+    canvasRevision = revision;
     // **Update the form input fields with the current layout dimensions**
     $("#x-dimension").val(layoutDimensions.x);
     $("#y-dimension").val(layoutDimensions.y);
@@ -488,7 +491,7 @@ endmodule
           updateMessageArea(data.error, "danger");
           return;
         }
-        if (data.changed !== false) updateLayout(data.layoutDimensions, data.gates);
+        if (data.changed !== false) updateLayout(data);
         let message = `${label} finished.`;
         if (algorithm === "wiring_reduction") {
           message = data.changed
@@ -859,6 +862,7 @@ endmodule
               success: function (data) {
                 if (data.success) {
                   cy.batch(() => createGridNodes(xDimension, yDimension));
+                  canvasRevision = data.revision;
                   cy.fit(cy.elements(), 32);
                   updateMessageArea(
                     "Layout resized successfully. Existing gates are preserved.",
@@ -877,7 +881,7 @@ endmodule
               },
               error: function (jqXHR, textStatus, errorThrown) {
                 updateMessageArea(
-                  "Error communicating with the server: " + errorThrown,
+                  jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
                   "danger",
                 );
               },
@@ -941,8 +945,7 @@ endmodule
       data: JSON.stringify({ x: layoutDimensions.x, y: layoutDimensions.y }),
       success: function (data) {
         if (data.success) {
-          // Reload the layout from the backend to reflect the reset
-          loadLayout();
+          updateLayout({ layoutDimensions, gates: [], revision: data.revision });
 
           updateMessageArea("Layout has been reset successfully.", "success");
         } else {
@@ -951,7 +954,7 @@ endmodule
       },
       error: function (jqXHR, textStatus, errorThrown) {
         updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
+          jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
           "danger",
         );
       },
@@ -1535,6 +1538,7 @@ endmodule
             }
 
             updateGateLabel(node);
+            canvasRevision = data.revision;
             // Resolve the Promise after successful placement
             resolve();
           } else {
@@ -1544,7 +1548,7 @@ endmodule
         },
         error: (jqXHR, textStatus, errorThrown) => {
           updateMessageArea(
-            "Error communicating with the server: " + errorThrown,
+            jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
             "danger",
           );
           reject();
@@ -1736,13 +1740,14 @@ endmodule
           // Update gate labels after deletion
           updateGateLabel(node);
 
+          canvasRevision = data.revision;
           updateMessageArea("Gate deleted successfully.", "success");
         } else {
           updateMessageArea("Failed to delete gate: " + data.error, "danger");
         }
       },
-      error: () => {
-        updateMessageArea("Error communicating with the server.", "danger");
+      error: (xhr) => {
+        updateMessageArea(xhr.responseJSON?.error || "Error communicating with the server.", "danger");
       },
       complete: () => {
         editingLayout = false;
@@ -1863,6 +1868,7 @@ endmodule
           updateGateLabel(selectedNode);
           updateGateLabel(selectedSourceNode);
 
+          canvasRevision = data.revision;
           updateMessageArea("Gates connected successfully.", "success");
         } else {
           updateMessageArea("Failed to connect gates: " + data.error, "danger");
@@ -1872,8 +1878,8 @@ endmodule
         selectedSourceNode = null;
         selectedNode = null;
       },
-      error: () => {
-        updateMessageArea("Error communicating with the server.", "danger");
+      error: (xhr) => {
+        updateMessageArea(xhr.responseJSON?.error || "Error communicating with the server.", "danger");
         selectedSourceNode.removeClass("highlighted");
         selectedNode.removeClass("highlighted");
         selectedSourceNode = null;
@@ -1970,6 +1976,7 @@ endmodule
           }
           updateGateLabel(selectedNode);
 
+          canvasRevision = data.revision;
           updateMessageArea("Gate moved successfully.", "success");
         } else {
           updateMessageArea("Failed to move gate: " + data.error, "danger");
@@ -1979,8 +1986,8 @@ endmodule
         selectedSourceNode = null;
         selectedNode = null;
       },
-      error: () => {
-        updateMessageArea("Error communicating with the server.", "danger");
+      error: (xhr) => {
+        updateMessageArea(xhr.responseJSON?.error || "Error communicating with the server.", "danger");
         selectedSourceNode.removeClass("highlighted");
         selectedNode.removeClass("highlighted");
         selectedSourceNode = null;
@@ -2126,18 +2133,19 @@ endmodule
     });
   });
 
-  setupLayoutInspector(downloadLayout);
+  setupLayoutInspector(downloadLayout, () => canvasRevision);
 
   // Export Layout
-  async function downloadLayout(route, filename, options) {
+  async function downloadLayout(route, filename, options = {}) {
     let objectUrl;
+    const headers = { "X-Layout-Revision": canvasRevision, ...options.headers };
     try {
-      const response = await fetch(route, options);
+      const response = await fetch(route, { ...options, headers });
       if (response.headers.get("content-type")?.includes("application/json")) {
         const result = await response.json();
         if (route === "/export_layout" && result.can_lower_wires) {
           if (confirm("FGL v2 does not support upper wires above empty tiles. Move these wires down in the exported copy only?")) {
-            return downloadLayout("/export_layout?lower_wires=1", filename);
+            return downloadLayout("/export_layout?lower_wires=1", filename, { headers });
           }
           throw new Error("FGL export cancelled. The layout is unchanged.");
         }
@@ -2268,12 +2276,14 @@ endmodule
   });
 
   function loadLayout() {
+    const revision = canvasRevision;
     $.ajax({
       url: "/get_layout",
       type: "GET",
       success: (data) => {
+        if (revision !== canvasRevision) return;
         if (data.success) {
-          updateLayout(data.layoutDimensions, data.gates);
+          updateLayout(data);
 
           updateMessageArea("Layout loaded successfully.", "success");
         } else {
@@ -2285,7 +2295,7 @@ endmodule
       },
       error: (jqXHR, textStatus, errorThrown) => {
         updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
+          jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
           "danger",
         );
       },

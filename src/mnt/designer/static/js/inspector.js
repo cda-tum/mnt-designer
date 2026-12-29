@@ -1,5 +1,5 @@
 // Fetch the native report only when requested. A technology change needs only a new drawing.
-function setupLayoutInspector(downloadLayout) {
+function setupLayoutInspector(downloadLayout, canvasRevision) {
   const modal = document.getElementById("inspectorModal");
   const find = (selector) => modal.querySelector(selector);
   const picker = modal.querySelectorAll("[data-technology]");
@@ -142,13 +142,13 @@ function setupLayoutInspector(downloadLayout) {
     for (const button of picker) button.disabled = true;
     message.textContent = "Checking the layout…";
     try {
-      const report = await (await fetch("/layout_report", { signal })).json();
+      headers = { "X-Layout-Revision": canvasRevision() };
+      const report = await (await fetch("/layout_report", { signal, headers })).json();
       if (signal.aborted) return;
       if (!report.success) throw new Error(report.error);
-      headers = { "X-Layout-Revision": report.revision };
       showReport(report);
       if (report.errors) {
-        message.textContent = "Resolve design rule errors to preview cells. You can still save unfinished layouts from Export.";
+        message.textContent = "Resolve design rule errors before previewing or exporting cells.";
         return;
       }
       for (const button of picker) button.disabled = false;

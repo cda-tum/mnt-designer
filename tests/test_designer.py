@@ -169,7 +169,7 @@ def test_exports_and_fgl_roundtrip(placed, tmp_path, monkeypatch):
     post(placed, "/reset_layout", {"x": 2, "y": 2})
     imported = placed.post("/import_layout", data={"file": (io.BytesIO(exports["/export_layout"]), "example.fgl")})
     assert imported.get_json()["success"]
-    assert placed.get("/get_layout").get_json() == original
+    assert placed.get("/get_layout").get_json() == original | {"revision": imported.get_json()["revision"]}
 
 
 @pytest.mark.parametrize("export_format", ["svg", "sqd"])

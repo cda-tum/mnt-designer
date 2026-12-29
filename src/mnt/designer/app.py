@@ -83,6 +83,40 @@ _layout_revisions = {}
 _state_lock = threading.Lock()
 
 
+def _layout_conflict(session_id):
+    """Check under _state_lock before starting an edit or taking a snapshot."""
+    if session_id in _layout_writers:
+        return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
+    expected = request.headers.get("X-Layout-Revision")
+    if expected is not None and expected != _layout_revisions.get(session_id, "empty"):
+        return jsonify(success=False, error="The layout changed in another tab. Reload the page to refresh it."), 409
+    return None
+
+
+def _layout_updated(**details):
+    """Publish a revision only when a writer commits a change."""
+    revision = uuid.uuid4().hex
+    _layout_revisions[session["session_id"]] = revision
+    return jsonify(success=True, revision=revision, **details)
+
+
+def _with_layout_snapshot(view):
+    """Read the layout and its revision together, then release the lock for expensive operations."""
+
+    @wraps(view)
+    def snapshot(**kwargs):
+        session_id = session.get("session_id")
+        with _state_lock:
+            if conflict := _layout_conflict(session_id):
+                return conflict
+            layout = layouts.get(session_id)
+            revision = _layout_revisions.get(session_id, "empty")
+            copy = layout.clone() if layout is not None else None
+        return view(copy, revision, **kwargs)
+
+    return snapshot
+
+
 def _edits_layout(view):
     """Keep simultaneous edits in two tabs from overwriting one another."""
 
@@ -90,10 +124,9 @@ def _edits_layout(view):
     def exclusive(**kwargs):
         session_id = session["session_id"]
         with _state_lock:
-            if session_id in _layout_writers:
-                return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
+            if conflict := _layout_conflict(session_id):
+                return conflict
             _layout_writers.add(session_id)
-            _layout_revisions.pop(session_id, None)
         try:
             return view(**kwargs)
         finally:
@@ -105,10 +138,10 @@ def _edits_layout(view):
 
 def _with_progress(view):
     @wraps(view)
-    def tracked():
+    def tracked(*args):
         run_id = request.headers.get("X-Progress-ID")
         if run_id is None:
-            return view(on_progress=None)
+            return view(*args, on_progress=None)
         if not re.fullmatch("[0-9a-f]{32}", run_id):
             return jsonify(success=False, error="Invalid progress ID."), 400
         key = (session["session_id"], run_id)
@@ -123,7 +156,7 @@ def _with_progress(view):
                 _progress[key] = {"task": task, "completed": completed, "total": total}
 
         try:
-            return view(on_progress=update)
+            return view(*args, on_progress=update)
         finally:
             with _state_lock:
                 del _progress[key]
@@ -200,8 +233,10 @@ def create_layout(reset):
             _, maximum = layout.bounding_box()
             if maximum is not None and (maximum.x >= width or maximum.y >= height):
                 return jsonify({"success": False, "error": "Layout dimensions would hide existing gates."}), 400
+            if (layout.width(), layout.height()) == (width, height):
+                return jsonify(success=True, revision=_layout_revisions.get(session_id, "empty"))
             layout.resize(extent)
-        return jsonify({"success": True})
+        return _layout_updated()
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -341,12 +376,9 @@ def place_gate():
             layout.create_buf(lower, (x, y, 0))
             layout.create_buf(upper, (x, y, 1))
 
-        return jsonify(
-            {
-                "success": True,
-                "updateFirstBufToFanout": len(sources) >= 1 and layout.fanout_size(sources[0]) == 2,
-                "updateSecondBufToFanout": len(sources) == 2 and layout.fanout_size(sources[1]) == 2,
-            }
+        return _layout_updated(
+            updateFirstBufToFanout=len(sources) >= 1 and layout.fanout_size(sources[0]) == 2,
+            updateSecondBufToFanout=len(sources) == 2 and layout.fanout_size(sources[1]) == 2,
         )
     except RequestEntityTooLarge:
         raise
@@ -372,7 +404,7 @@ def delete_gate():
                 found = True
         if not found:
             return jsonify({"success": False, "error": "Gate not found at the specified position."})
-        return jsonify({"success": True})
+        return _layout_updated()
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -440,13 +472,7 @@ def connect_gates():
             layout.connect(source, port)
             coordinates = [(sx, sy), (tx, ty)]
 
-        return jsonify(
-            {
-                "success": True,
-                "updateBufToFanout": layout.fanout_size(source) == 2,
-                "path": coordinates,
-            }
-        )
+        return _layout_updated(updateBufToFanout=layout.fanout_size(source) == 2, path=coordinates)
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -486,7 +512,7 @@ def move_gate():
                     layout.disconnect(layout_input_port(node, index))
             layout.move_object(node, (tx, ty, z))
 
-        return jsonify({"success": True, "updateGateType": data["source_gate_type"] == "fanout"})
+        return _layout_updated(updateGateType=data["source_gate_type"] == "fanout")
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -494,10 +520,9 @@ def move_gate():
 
 
 @app.route("/check_design_rules", methods=["POST"])
-def check_design_rules():
+@_with_layout_snapshot
+def check_design_rules(layout, _revision):
     try:
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
@@ -508,13 +533,13 @@ def check_design_rules():
 
 
 @app.route("/check_equivalence", methods=["POST"])
-def check_equivalence():
+@_with_layout_snapshot
+def check_equivalence(layout, _revision):
     try:
         session_id = session.get("session_id")
         if not session_id:
             return jsonify({"success": False, "error": "Session not found."}), 400
 
-        layout = layouts.get(session_id)
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."}), 404
 
@@ -568,11 +593,9 @@ def _send_layout_file(layout, writer, filename, mimetype, *params, **options):
 
 
 @app.route("/export_layout", methods=["GET"])
-def export_layout():
+@_with_layout_snapshot
+def export_layout(layout, _revision):
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
-
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
@@ -586,7 +609,6 @@ def export_layout():
                         "can_lower_wires": True,
                     }
                 ), 422
-            layout = layout.clone()
             for wire, tile in unpaired:
                 layout.move_object(wire, tile)
         return _send_layout_file(layout, write_fgl_layout, "layout.fgl", "application/fgl")
@@ -602,11 +624,9 @@ def export_layout():
 
 
 @app.route("/export_dot_layout", methods=["GET"])
-def export_dot_layout():
+@_with_layout_snapshot
+def export_dot_layout(layout, _revision):
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
-
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
@@ -616,32 +636,13 @@ def export_dot_layout():
         return _internal_error_response()
 
 
-def _with_layout_snapshot(view):
-    """Keep the report, previews and native downloads on the same layout across tabs."""
-
-    @wraps(view)
-    def snapshot(**kwargs):
-        session_id = session.get("session_id")
-        with _state_lock:
-            if session_id in _layout_writers:
-                return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
-            layout = layouts.get(session_id)
-            if layout is None or layout.is_empty():
-                return jsonify(success=False, error="Place or import a circuit first."), 404
-            revision = _layout_revisions.setdefault(session_id, uuid.uuid4().hex)
-            if request.headers.get("X-Layout-Revision", revision) != revision:
-                return jsonify(success=False, error="The layout changed. Reopen the inspector to refresh it."), 409
-            copy = layout.clone()
-        return view(copy, revision, **kwargs)
-
-    return snapshot
-
-
 @app.get("/layout_report")
 @_with_layout_snapshot
 def layout_report(layout, revision):
     """Calculate timing on demand, leaving unfinished layouts available for inspection."""
     try:
+        if layout is None or layout.is_empty():
+            return jsonify(success=False, error="Place or import a circuit first."), 404
         counts = count_gate_types(layout)
         gates = {
             "AND": counts.num_and2,
@@ -701,6 +702,10 @@ def export_cell_layout(layout, _revision, technology):
     writer, filename = output
 
     try:
+        if layout is None or layout.is_empty():
+            return jsonify(success=False, error="Place or import a circuit first."), 404
+        if gate_level_drvs(layout)[1]:
+            return jsonify(success=False, error="Resolve design rule errors before exporting cells."), 422
         options = {}
         if technology == "sidb":
             if not layout.is_clocking_scheme("2DDWAVE"):
@@ -736,8 +741,9 @@ def export_cell_layout(layout, _revision, technology):
 
 
 @app.route("/design_sidb_layout", methods=["POST"])
+@_with_layout_snapshot
 @_with_progress
-def design_sidb_layout(on_progress):
+def design_sidb_layout(layout, _revision, on_progress):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "Expected JSON gate-design settings."}), 400
@@ -776,7 +782,6 @@ def design_sidb_layout(on_progress):
     if type(base) is not int or base not in (2, 3):
         return jsonify({"success": False, "error": "Choose 2 or 3 charge states."}), 400
 
-    layout = layouts.get(session.get("session_id"))
     if layout is None or not layout.num_pis() or not layout.num_pos():
         return jsonify({"success": False, "error": "Create a connected layout with inputs and outputs first."}), 400
     if not sidb_design_lock.acquire(blocking=False):
@@ -850,7 +855,7 @@ def import_layout():
         session_id = session["session_id"]
         layouts[session_id] = layout
 
-        return jsonify({"success": True})
+        return _layout_updated()
 
     except RequestEntityTooLarge:
         raise
@@ -859,16 +864,15 @@ def import_layout():
 
 
 @app.route("/get_layout", methods=["GET"])
-def get_layout():
+@_with_layout_snapshot
+def get_layout(layout, revision):
     try:
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
         # Extract layout data
         layout_dimensions, gates = get_layout_information(layout)
-        return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
+        return jsonify(success=True, revision=revision, layoutDimensions=layout_dimensions, gates=gates)
     except Exception:
         return _internal_error_response()
 
@@ -968,7 +972,7 @@ def import_verilog_code():
 def _store_layout(layout, **details):
     dimensions, gates = get_layout_information(layout)
     layouts[session["session_id"]] = layout
-    return jsonify(success=True, layoutDimensions=dimensions, gates=gates, **details)
+    return _layout_updated(layoutDimensions=dimensions, gates=gates, **details)
 
 
 @app.route("/apply_orthogonal", methods=["POST"])

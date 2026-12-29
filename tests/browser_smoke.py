@@ -57,4 +57,11 @@ def test_import_edit_and_export(page, live_url):
     expect(page.locator("#cell-count")).to_contain_text("SIM(7)")
     page.keyboard.press("Escape")
     expect(page.locator("#inspectorModal")).to_be_hidden()
+    # Simulate another tab replacing the layout while this canvas still shows the original.
+    token = page.locator('meta[name="csrf-token"]').get_attribute("content")
+    replaced = page.request.post(f"{live_url}reset_layout", headers={"X-CSRF-Token": token}, data={"x": 2, "y": 2})
+    assert replaced.ok
+    page.locator("#inspect-button").click()
+    expect(page.locator("#cell-message")).to_contain_text("layout changed")
+    expect(page.locator("#cell-native")).to_be_hidden()
     assert not errors
