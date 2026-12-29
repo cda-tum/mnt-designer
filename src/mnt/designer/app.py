@@ -545,8 +545,20 @@ def _send_layout_file(layout, writer, filename, mimetype, *params, **options):
     with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
         path = Path(directory) / filename
         writer(layout, str(path), *params, **options)
-        content = io.BytesIO(path.read_bytes())
-    return send_file(content, as_attachment=True, mimetype=mimetype, download_name=filename)
+        content = path.read_bytes()
+
+    # Leave room for the multipart headers when uploading the downloaded layout again.
+    limit = app.config["MAX_CONTENT_LENGTH"]
+    too_large = False
+    if writer is write_fgl_layout and limit is not None and len(content) + 1024 > limit:
+        # Only strip indentation from native v2 output. The writer escapes whitespace in names.
+        content = re.sub(rb">\r?\n[ \t]*<", b"><", content)
+        too_large = len(content) + 1024 > limit
+
+    response = send_file(io.BytesIO(content), as_attachment=True, mimetype=mimetype, download_name=filename)
+    if too_large:
+        response.headers["X-Designer-Reimport"] = "too-large"
+    return response
 
 
 @app.route("/export_layout", methods=["GET"])
@@ -755,11 +767,14 @@ def import_layout():
             except fgl_parsing_error:
                 return jsonify({"success": False, "error": "Select a valid Cartesian FGL layout."}), 400
 
-        # Override the current layout with the imported layout
-        session_id = session["session_id"]
-        layouts[session_id] = layout
+        # Valid FGL can contain gates that the editor cannot render.
+        try:
+            dimensions, gates = get_layout_information(layout)
+        except ValueError:
+            return jsonify(success=False, error="This layout contains gates Designer cannot display."), 422
 
-        return jsonify({"success": True})
+        layouts[session["session_id"]] = layout
+        return jsonify(success=True, layoutDimensions=dimensions, gates=gates)
 
     except RequestEntityTooLarge:
         raise

@@ -2131,6 +2131,12 @@ endmodule
         throw new Error(result.error || "The layout could not be exported.");
       }
       if (!response.ok) throw new Error(`Export failed (HTTP ${response.status}).`);
+      if (
+        response.headers.get("X-Designer-Reimport") === "too-large" &&
+        !confirm("This file may exceed the upload limit. You may need fiction to reopen it. Download anyway?")
+      ) {
+        throw new Error("FGL export cancelled. The layout is unchanged.");
+      }
       objectUrl = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
       link.href = objectUrl;
@@ -2228,8 +2234,7 @@ endmodule
         success: (data) => {
           $("#import-button").prop("disabled", false); // Re-enable button
           if (data.success) {
-            // Reload the layout and show a success message
-            loadLayout();
+            updateLayout(data.layoutDimensions, data.gates);
             updateMessageArea("Layout imported successfully.", "success");
           } else {
             updateMessageArea(
