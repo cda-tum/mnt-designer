@@ -12,6 +12,7 @@ import threading
 import uuid
 import webbrowser
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from functools import wraps
 from importlib.metadata import version
 from pathlib import Path
@@ -22,6 +23,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from mnt.designer import design_rules, plane, sidb_design
 from mnt.pyfiction.layouts import cartesian_gate_layout, layout_input_port, obstructions
 from mnt.pyfiction.layouts.io import fgl_parsing_error, read_fgl_layout, write_dot_layout, write_fgl_layout
+from mnt.pyfiction.networks import technology_network
 from mnt.pyfiction.networks.io import read_network
 from mnt.pyfiction.physical_design import (
     apply_bestagon_library,
@@ -57,11 +59,15 @@ app.config["TRUSTED_HOSTS"] = ["localhost", "127.0.0.1", "[::1]"] + [
 # Layouts and networks are process-local; use a single worker for hosted instances.
 layouts = {}
 
-# In-memory storage for user networks
-networks = {}
 
-# In-memory storage for user verilog
-verilogs = {}
+@dataclass(frozen=True)
+class _Source:
+    code: str
+    network: technology_network | None
+    revision: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+sources: dict[str, _Source] = {}
 
 # The server uses one worker; run at most one native gate search at a time.
 sidb_design_lock = threading.Lock()
@@ -197,17 +203,43 @@ def create_layout(reset):
         return _internal_error_response()
 
 
-def _store_source(code, network):
+def _source_conflict(source):
+    expected = request.headers.get("X-Source-Revision")
+    if expected is not None and expected != (source.revision if source else "empty"):
+        return jsonify(success=False, error="Verilog changed in another tab. Copy any edits and reload the page."), 409
+    return None
+
+
+def _with_source(view):
+    """Use the exact network whose revision was displayed in the editor."""
+
+    @wraps(view)
+    def snapshot(*args, **kwargs):
+        with _state_lock:
+            source = sources.get(session["session_id"])
+            if conflict := _source_conflict(source):
+                return conflict
+        return view(*args, network=source.network if source else None, **kwargs)
+
+    return snapshot
+
+
+def _store_source(code, network, *, return_code=False):
     session_id = session["session_id"]
+    source = _Source(code, network)
     with _state_lock:
-        networks[session_id] = network
-        verilogs[session_id] = code
+        if conflict := _source_conflict(sources.get(session_id)):
+            return conflict
+        sources[session_id] = source
+    result = {"success": True, "sourceRevision": source.revision}
+    if return_code:
+        result["code"] = code
+    return jsonify(result)
 
 
 @app.route("/reset_editor", methods=["POST"])
 def reset_editor():
-    _store_source("", None)
-    return jsonify(success=True, code="")
+    return _store_source("", None, return_code=True)
 
 
 def _gate_layer(layout, x, y):
@@ -490,7 +522,8 @@ def check_design_rules():
 
 
 @app.route("/check_equivalence", methods=["POST"])
-def check_equivalence():
+@_with_source
+def check_equivalence(network):
     try:
         session_id = session.get("session_id")
         if not session_id:
@@ -500,12 +533,14 @@ def check_equivalence():
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."}), 404
 
-        network = networks.get(session_id)
         if not network:
             return jsonify({"success": False, "error": "Network not found."}), 404
 
         mapping = plane.input_mapping(network, layout)
         equivalence, counter_example = check_equivalence_function(layout, network, mapping)
+        with _state_lock:
+            if sources[session_id].network is not network:
+                return jsonify(success=False, error="Verilog changed during verification. Reload the page."), 409
 
         return (
             jsonify(
@@ -824,13 +859,14 @@ def get_verilog_code():
         session_id = session["session_id"]
 
         # Retrieve the Verilog code for the current session
-        code = verilogs.get(session_id)
+        with _state_lock:
+            source = sources.get(session_id)
 
-        if code is None:
+        if source is None:
             return jsonify({"success": False, "error": "Verilog code not found."})
 
         # Return the Verilog code
-        return jsonify({"success": True, "code": code}), 200
+        return jsonify(success=True, code=source.code, sourceRevision=source.revision)
 
     except Exception:
         return _internal_error_response(), 500
@@ -849,8 +885,7 @@ def save_verilog_code():
         data = request.json
         code = data.get("code", "")
 
-        _store_source(code, _read_verilog(code))
-        return jsonify({"success": True})
+        return _store_source(code, _read_verilog(code))
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -868,10 +903,7 @@ def import_verilog_code():
         # Read the file content
         code = uploaded_file.read().decode("utf-8")
 
-        _store_source(code, _read_verilog(code))
-
-        # Return the code to be displayed in the editor
-        return jsonify({"success": True, "code": code})
+        return _store_source(code, _read_verilog(code), return_code=True)
 
     except RequestEntityTooLarge:
         raise
@@ -884,7 +916,7 @@ def _store_layout(layout, *, source=None, **details):
     session_id = session["session_id"]
     with _state_lock:
         # Each successful save/import replaces the network, even in another tab.
-        if source is not None and networks.get(session_id) is not source:
+        if source is not None and sources[session_id].network is not source:
             return jsonify(success=False, error="Verilog changed during placement. Run placement again."), 409
         layouts[session_id] = layout
     return jsonify(success=True, layoutDimensions=dimensions, gates=gates, **details)
@@ -893,10 +925,9 @@ def _store_layout(layout, *, source=None, **details):
 @app.route("/apply_orthogonal", methods=["POST"])
 @_edits_layout
 @_with_progress
-def apply_orthogonal(on_progress):
+@_with_source
+def apply_orthogonal(on_progress, network):
     try:
-        session_id = session["session_id"]
-        network = networks.get(session_id)
         if not network:
             return jsonify(
                 {
@@ -937,8 +968,8 @@ def apply_orthogonal(on_progress):
 @app.post("/apply_plane")
 @_edits_layout
 @_with_progress
-def apply_plane(on_progress):
-    network = networks.get(session["session_id"])
+@_with_source
+def apply_plane(on_progress, network):
     if not network:
         return jsonify(success=False, error="Save or import Verilog first.")
     try:
@@ -955,10 +986,9 @@ def apply_plane(on_progress):
 @app.route("/apply_gold", methods=["POST"])
 @_edits_layout
 @_with_progress
-def apply_gold(on_progress):
+@_with_source
+def apply_gold(on_progress, network):
     try:
-        session_id = session["session_id"]
-        network = networks.get(session_id)
         if not network:
             return jsonify(
                 {
@@ -1015,10 +1045,9 @@ def apply_gold(on_progress):
 @app.route("/apply_exact", methods=["POST"])
 @_edits_layout
 @_with_progress
-def apply_exact(on_progress):
+@_with_source
+def apply_exact(on_progress, network):
     try:
-        session_id = session["session_id"]
-        network = networks.get(session_id)
         if not network:
             return jsonify(
                 {

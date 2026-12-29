@@ -11,11 +11,11 @@ for (const missing of ["ace", "ace/theme/chrome", "ace/mode/verilog", null]) {
     document: { querySelector: () => ({ content: "session-token" }) },
     $: Object.assign(() => ({ ready: (callback) => callback() }), {
       ajaxPrefilter(callback) {
-        for (const [type, crossDomain, expected] of [["POST", false, 1], ["GET", false, 0], ["POST", true, 0]]) {
+        for (const [type, crossDomain, expected] of [["POST", false, 2], ["GET", false, 0], ["POST", true, 0]]) {
           const headers = [];
           callback({ type, crossDomain }, {}, { setRequestHeader: (...args) => headers.push(args) });
           assert.equal(headers.length, expected);
-          if (expected) assert.deepEqual(headers[0], ["X-CSRF-Token", "session-token"]);
+          if (expected) assert.deepEqual(headers, [["X-CSRF-Token", "session-token"], ["X-Source-Revision", "empty"]]);
         }
       },
     }), started: false,
@@ -59,7 +59,7 @@ function createEditor() {
   vm.createContext(context);
   vm.runInContext(editorCode + importCode + loadCode + "\nglobalThis.subject = { replaceEditorCode, loadEditor, get valid() { return valid_verilog; } };", context);
   const flush = () => { const queued = [...timers.values()]; timers.clear(); queued.forEach((fn) => fn()); };
-  const complete = (request, data = { success: true }) => { request.success(data); request.complete?.(); };
+  const complete = (request, data = { success: true }) => { request.success({sourceRevision: "saved-revision", ...data}); request.complete?.(); };
   return { context, editor, pending, handlers, flush, complete, statuses };
 }
 
@@ -184,7 +184,7 @@ console.log("PASS: algorithm forms validate before submitting and preserve optio
     return { removeClass() { return this; }, addClass() { return this; }, text(value) { message = value; }, on() {} };
   };
   dollar.ajax = (options) => { errorHandler = options.error; };
-  const feedback = { $: dollar, valid_verilog: true, editorRevision: 0, layoutRevision: 0 };
+  const feedback = { $: dollar, invalidateEquivalence() {}, valid_verilog: true, editorRevision: 0, layoutRevision: 0 };
   vm.createContext(feedback);
   vm.runInContext(source.slice(source.indexOf("  // Message area update function"), source.indexOf("  // Handle layout creation")), feedback);
   vm.runInContext('updateMessageArea("Visible failure", "danger")', feedback);

@@ -104,3 +104,24 @@ def test_new_source_discards_stale_placement(client, monkeypatch):
     assert response.status_code == 409
     assert "Verilog changed" in response.get_json()["error"]
     assert client.get("/get_layout").get_json() == original
+
+
+def test_stale_tab_cannot_place_verify_or_overwrite_new_verilog(client):
+    first = post(client, "/save_verilog_code", {"code": VERILOG})
+    post(client, "/apply_orthogonal")
+    original = client.get("/get_layout").get_json()
+    stale = {"X-Source-Revision": first["sourceRevision"]}
+    new_code = VERILOG.replace("&", "|")
+    imported = client.post("/import_verilog_code", data={"file": (io.BytesIO(new_code.encode()), "or.v")}).get_json()
+    assert imported["sourceRevision"] != first["sourceRevision"]
+    for route in ("apply_orthogonal", "apply_gold", "apply_exact", "apply_plane", "check_equivalence", "reset_editor"):
+        assert client.post(f"/{route}", headers=stale, json={}).status_code == 409
+    assert client.post("/save_verilog_code", headers=stale, json={"code": VERILOG}).status_code == 409
+    assert client.get("/get_layout").get_json() == original
+    assert client.get("/get_verilog_code").get_json() == imported
+    current = {"X-Source-Revision": imported["sourceRevision"]}
+    assert client.post("/check_equivalence", headers=current).get_json()["equivalence"] == "NO"
+    assert client.post("/apply_plane", headers=current).get_json()["success"]
+    assert client.post("/check_equivalence", headers=current).get_json()["equivalence"] == "STRONG"
+    assert client.post("/reset_editor", headers=current).get_json()["sourceRevision"] != imported["sourceRevision"]
+    assert client.post("/apply_plane", headers=current).status_code == 409

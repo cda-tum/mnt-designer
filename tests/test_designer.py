@@ -29,7 +29,7 @@ EXPORTS = {
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setitem(designer.app.config, "TESTING", True)
-    for name in ("layouts", "networks", "verilogs"):
+    for name in ("layouts", "sources"):
         monkeypatch.setattr(designer, name, {})
     with designer.app.test_client() as client:
         authorize(client)
@@ -113,7 +113,7 @@ def test_unexpected_errors_are_logged_without_leaking(client, monkeypatch, caplo
         def get(_key):
             raise RuntimeError(detail)
 
-    monkeypatch.setattr(designer, "verilogs", FailingStore())
+    monkeypatch.setattr(designer, "sources", FailingStore())
     with caplog.at_level("ERROR", logger=designer.app.logger.name):
         response = client.get("/get_verilog_code")
 
@@ -464,7 +464,7 @@ def test_oversized_uploads_rejected_before_parsing(placed, monkeypatch, route, e
 
 def test_import_verilog_and_safe_layout_edits(client):
     imported = client.post("/import_verilog_code", data={"file": (io.BytesIO(VERILOG.encode()), "example.v")})
-    assert imported.get_json() == {"success": True, "code": VERILOG}
+    assert imported.get_json()["success"] and imported.get_json()["code"] == VERILOG
     post(client, "/create_layout", {"x": 3, "y": 3})
     for x, y in ((0, 0), (2, 2)):
         post(client, "/place_gate", {"x": x, "y": y, "gate_type": "pi", "params": {}})
