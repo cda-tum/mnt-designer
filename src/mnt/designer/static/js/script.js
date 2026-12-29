@@ -1,10 +1,12 @@
 $(document).ready(() => {
   const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+  let sourceRevision = "empty";
   let canvasRevision = "empty";
   $.ajaxPrefilter((options, _original, xhr) => {
     if (!options.crossDomain && options.type.toUpperCase() === "POST") {
       xhr.setRequestHeader("X-CSRF-Token", csrfToken);
       xhr.setRequestHeader("X-Layout-Revision", canvasRevision);
+      xhr.setRequestHeader("X-Source-Revision", sourceRevision);
     }
   });
   // Do not let Ace retry a blocked startup module through its unchecked lazy loader.
@@ -66,6 +68,8 @@ $(document).ready(() => {
       contentType: "application/json",
       data: JSON.stringify({ code: code }),
       success: function (data) {
+        // The next queued save must build on this write even if the editor changed meanwhile.
+        if (data.success) sourceRevision = data.sourceRevision;
         if (revision !== editorRevision) return;
         valid_verilog = data.success && Boolean(code.trim());
         setEditorStatus(data.success ? "Saved" : "Check Verilog", data.success ? "saved" : "error");
@@ -107,14 +111,15 @@ $(document).ready(() => {
   }
   editor.session.on("change", editorChanged);
 
-  function replaceEditorCode(code, saved = false) {
+  function replaceEditorCode(code, savedRevision) {
     invalidateEquivalence();
     clearTimeout(editorSaveTimer);
     pendingVerilogSave = false;
     replacingEditorCode = true;
     editor.setValue(code, -1);
     replacingEditorCode = false;
-    if (saved) {
+    if (savedRevision) {
+      sourceRevision = savedRevision;
       editorRevision += 1;
       valid_verilog = Boolean(code.trim());
       setEditorStatus(code.trim() ? "Saved" : "Ready", code.trim() ? "saved" : "empty");
@@ -703,6 +708,7 @@ endmodule
       }
       clearTimeout(editorSaveTimer);
       pendingVerilogSave = false;
+      const wasSaved = valid_verilog;
       valid_verilog = false;
       editor.setReadOnly(true);
       setEditorStatus("Importing…", "saving");
@@ -722,7 +728,7 @@ endmodule
         success: (data) => {
           if (data.success) {
             // Load the code into the editor
-            replaceEditorCode(data.code, true);
+            replaceEditorCode(data.code, data.sourceRevision);
             updateMessageArea("Verilog code imported successfully.", "success");
           } else {
             setEditorStatus("Import failed", "error");
@@ -747,6 +753,9 @@ endmodule
             // Before any load or edit, the empty editor is not an intentional clear.
             if (editorRevision === 0) {
               loadEditor();
+            } else if (wasSaved) {
+              valid_verilog = true;
+              setEditorStatus("Saved", "saved");
             } else {
               editorSaveTimer = setTimeout(saveVerilog, 700);
             }
@@ -2119,6 +2128,8 @@ endmodule
         }
       },
       error: (jqXHR, textStatus, errorThrown) => {
+        if (layout !== layoutRevision || editor !== editorRevision) return;
+        invalidateEquivalence();
         updateMessageArea(
           "Failed to check equivalence: " + (jqXHR.responseJSON?.error || errorThrown),
           "danger",
@@ -2317,7 +2328,7 @@ endmodule
         if (revision !== editorRevision || editor.getReadOnly()) return;
         if (data.success) {
           // Load the Verilog code into the Ace Editor
-          replaceEditorCode(data.code, true);
+          replaceEditorCode(data.code, data.sourceRevision);
         } else {
           setEditorStatus("Ready", "empty");
           valid_verilog = false;
