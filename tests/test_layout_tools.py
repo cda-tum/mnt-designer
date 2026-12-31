@@ -36,6 +36,41 @@ def test_plane_duplicate_inputs_survive_fgl_roundtrip(client):
     assert verification["tiedInputs"]
 
 
+def test_inspector_uses_one_layout_for_timing_preview_and_download(client):
+    post(client, "/save_verilog_code", {"code": HALF_ADDER})
+    result = post(client, "/apply_orthogonal")
+    headers = {"X-Layout-Revision": result["revision"]}
+    assert client.get("/get_layout").get_json()["revision"] == result["revision"]
+    report = client.get("/layout_report", headers=headers).get_json()
+    assert report["clocking"] == "2DDWAVE"
+    assert report["gates"] == {"AND": 1, "XOR": 1}
+    assert (report["criticalPath"], report["cyclesPerResult"]) == (10, 1)
+    assert report["revision"] == result["revision"]
+    preview = client.get("/export_sidb_layout?preview=1", headers=headers)
+    assert preview.mimetype == "image/svg+xml"
+    assert int(preview.headers["X-Cell-Count"]) > 0
+
+    gate = next(g for g in result["gates"] if g["type"] == "and")
+    post(client, "/delete_gate", {"x": gate["x"], "y": gate["y"]})
+    for route in ("/layout_report", "/export_sidb_layout?format=sqd", "/export_layout"):
+        assert client.get(route, headers=headers).status_code == 409
+    assert client.post("/reset_layout", headers=headers, json={"x": 1, "y": 1}).status_code == 409
+    unfinished = client.get("/layout_report").get_json()
+    assert unfinished["errors"] and unfinished["criticalPath"] is None
+    for route in ("/export_sidb_layout?preview=1", "/export_sidb_layout?format=sqd", "/export_qca_layout?format=qca"):
+        assert client.get(route).status_code == 422
+
+
+def test_rejected_and_unchanged_edits_preserve_the_inspected_layout(client, monkeypatch):
+    post(client, "/save_verilog_code", {"code": VERILOG})
+    result = post(client, "/apply_orthogonal")
+    headers = {"X-Layout-Revision": result["revision"]}
+    assert client.post("/create_layout", json={"x": 0, "y": 0}).status_code == 400
+    monkeypatch.setattr(designer, "wiring_reduction", lambda *_args, **_kwargs: None)
+    assert post(client, "/apply_wiring_reduction")["changed"] is False
+    assert client.get("/export_qca_layout?format=qca", headers=headers).status_code == 200
+
+
 def test_wiring_reduction_shortens_wires_and_rejects_broken_layout(client):
     post(client, "/save_verilog_code", {"code": HALF_ADDER})
     post(client, "/apply_orthogonal")

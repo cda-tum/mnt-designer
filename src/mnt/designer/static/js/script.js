@@ -1,9 +1,11 @@
 $(document).ready(() => {
   const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
   let sourceRevision = "empty";
+  let canvasRevision = "empty";
   $.ajaxPrefilter((options, _original, xhr) => {
     if (!options.crossDomain && options.type.toUpperCase() === "POST") {
       xhr.setRequestHeader("X-CSRF-Token", csrfToken);
+      xhr.setRequestHeader("X-Layout-Revision", canvasRevision);
       xhr.setRequestHeader("X-Source-Revision", sourceRevision);
     }
   });
@@ -303,7 +305,9 @@ endmodule
 
   function updateLayoutStatus() {
     $("#layout-size").text(layoutDimensions.x ? `${layoutDimensions.x} × ${layoutDimensions.y}` : "—");
-    $("#layout-gates").text(`${cy.nodes("[?hasGate]").length} occupied tiles`);
+    const occupied = cy.nodes("[?hasGate]").length;
+    $("#inspect-button").prop("disabled", !occupied);
+    $("#layout-gates").text(`${occupied} occupied tiles`);
     $("#canvas-empty").prop("hidden", cy.nodes().length > 0);
   }
 
@@ -313,7 +317,7 @@ endmodule
   // Load the editor from the backend
   loadEditor();
 
-  function updateLayout(layoutDimensions, gates) {
+  function updateLayout({ layoutDimensions, gates, revision }) {
     cancelPlacement(false);
     // Apply styles once, after all gates and connections are in place.
     cy.batch(() => {
@@ -338,6 +342,7 @@ endmodule
       cy.nodes("[?hasGate]").forEach(updateGateLabel);
     });
 
+    canvasRevision = revision;
     // **Update the form input fields with the current layout dimensions**
     $("#x-dimension").val(layoutDimensions.x);
     $("#y-dimension").val(layoutDimensions.y);
@@ -491,7 +496,7 @@ endmodule
           updateMessageArea(data.error, "danger");
           return;
         }
-        if (data.changed !== false) updateLayout(data.layoutDimensions, data.gates);
+        if (data.changed !== false) updateLayout(data);
         let message = `${label} finished.`;
         if (algorithm === "wiring_reduction") {
           message = data.changed
@@ -521,6 +526,12 @@ endmodule
   $("#plane-button").on("click", () => runLayout("plane", "PLANE"));
   $("#wiring-button").on("click", () => runLayout("wiring_reduction", "Wire reduction"));
 
+  $("#gold-input-spacing").on("input", function () {
+    const canVary = this.valueAsNumber > 0;
+    $("#gold-vary-spacing").prop("disabled", !canVary);
+    if (!canVary) $("#gold-vary-spacing").prop("checked", false);
+  });
+
   // Gold Button Click Event (opens modal automatically due to data-bs-toggle)
   $("#apply-gold").on("click", function () {
     if (!document.getElementById("gold-params-form").reportValidity()) return;
@@ -544,6 +555,7 @@ endmodule
 
     // Cost Metric (Remains as Select)
     const cost = $("#gold-cost").val();
+    const seed = $("#gold-seed").val();
 
     // Enable Multithreading
     const enable_multithreading =
@@ -558,6 +570,10 @@ endmodule
       planar: planar,
       cost: cost,
       enable_multithreading: enable_multithreading,
+      seed: seed === "" ? undefined : Number(seed),
+      tiles_to_skip_between_pis: Number($("#gold-input-spacing").val()),
+      randomize_tiles_to_skip_between_pis: $("#gold-vary-spacing:checked").val() === "true",
+      straight_inverters: $("#gold-straight-inverters:checked").val() === "true",
     };
 
     runLayout("gold", "GOLD", requestData);
@@ -567,16 +583,13 @@ endmodule
   $("#apply-exact").on("click", function () {
     if (!document.getElementById("exact-params-form").reportValidity()) return;
 
-    // Collect the parameter values from the modal form
-    // Upper Bound X
-    const upper_bound_x = Number($("#exact-upper-bound-x").val() || 1000);
-
-    // Upper Bound Y
-    const upper_bound_y = Number($("#exact-upper-bound-y").val() || 1000);
-
-    // Fixed Size
     const fixed_size =
       $("input[name='exact-fixed-size']:checked").val() === "true";
+    const area = $("#exact-upper-bound-area").val();
+    // A fixed layout requires an explicit tile count or both dimensions.
+    const fallback = fixed_size && !area ? undefined : 1000;
+    const upper_bound_x = Number($("#exact-upper-bound-x").val()) || fallback;
+    const upper_bound_y = Number($("#exact-upper-bound-y").val()) || fallback;
 
     // Number of Threads
     const num_threads = Number($("#exact-num-threads").val());
@@ -612,6 +625,7 @@ endmodule
     const requestData = {
       upper_bound_x: upper_bound_x,
       upper_bound_y: upper_bound_y,
+      upper_bound_area: area === "" ? undefined : Number(area),
       fixed_size: fixed_size,
       num_threads: num_threads,
       crossings: crossings,
@@ -857,6 +871,7 @@ endmodule
               success: function (data) {
                 if (data.success) {
                   cy.batch(() => createGridNodes(xDimension, yDimension));
+                  canvasRevision = data.revision;
                   cy.fit(cy.elements(), 32);
                   updateMessageArea(
                     "Layout resized successfully. Existing gates are preserved.",
@@ -875,7 +890,7 @@ endmodule
               },
               error: function (jqXHR, textStatus, errorThrown) {
                 updateMessageArea(
-                  "Error communicating with the server: " + errorThrown,
+                  jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
                   "danger",
                 );
               },
@@ -939,8 +954,7 @@ endmodule
       data: JSON.stringify({ x: layoutDimensions.x, y: layoutDimensions.y }),
       success: function (data) {
         if (data.success) {
-          // Reload the layout from the backend to reflect the reset
-          loadLayout();
+          updateLayout({ layoutDimensions, gates: [], revision: data.revision });
 
           updateMessageArea("Layout has been reset successfully.", "success");
         } else {
@@ -949,7 +963,7 @@ endmodule
       },
       error: function (jqXHR, textStatus, errorThrown) {
         updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
+          jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
           "danger",
         );
       },
@@ -1533,6 +1547,7 @@ endmodule
             }
 
             updateGateLabel(node);
+            canvasRevision = data.revision;
             // Resolve the Promise after successful placement
             resolve();
           } else {
@@ -1542,7 +1557,7 @@ endmodule
         },
         error: (jqXHR, textStatus, errorThrown) => {
           updateMessageArea(
-            "Error communicating with the server: " + errorThrown,
+            jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
             "danger",
           );
           reject();
@@ -1734,13 +1749,14 @@ endmodule
           // Update gate labels after deletion
           updateGateLabel(node);
 
+          canvasRevision = data.revision;
           updateMessageArea("Gate deleted successfully.", "success");
         } else {
           updateMessageArea("Failed to delete gate: " + data.error, "danger");
         }
       },
-      error: () => {
-        updateMessageArea("Error communicating with the server.", "danger");
+      error: (xhr) => {
+        updateMessageArea(xhr.responseJSON?.error || "Error communicating with the server.", "danger");
       },
       complete: () => {
         editingLayout = false;
@@ -1861,6 +1877,7 @@ endmodule
           updateGateLabel(selectedNode);
           updateGateLabel(selectedSourceNode);
 
+          canvasRevision = data.revision;
           updateMessageArea("Gates connected successfully.", "success");
         } else {
           updateMessageArea("Failed to connect gates: " + data.error, "danger");
@@ -1870,8 +1887,8 @@ endmodule
         selectedSourceNode = null;
         selectedNode = null;
       },
-      error: () => {
-        updateMessageArea("Error communicating with the server.", "danger");
+      error: (xhr) => {
+        updateMessageArea(xhr.responseJSON?.error || "Error communicating with the server.", "danger");
         selectedSourceNode.removeClass("highlighted");
         selectedNode.removeClass("highlighted");
         selectedSourceNode = null;
@@ -1968,6 +1985,7 @@ endmodule
           }
           updateGateLabel(selectedNode);
 
+          canvasRevision = data.revision;
           updateMessageArea("Gate moved successfully.", "success");
         } else {
           updateMessageArea("Failed to move gate: " + data.error, "danger");
@@ -1977,8 +1995,8 @@ endmodule
         selectedSourceNode = null;
         selectedNode = null;
       },
-      error: () => {
-        updateMessageArea("Error communicating with the server.", "danger");
+      error: (xhr) => {
+        updateMessageArea(xhr.responseJSON?.error || "Error communicating with the server.", "danger");
         selectedSourceNode.removeClass("highlighted");
         selectedNode.removeClass("highlighted");
         selectedSourceNode = null;
@@ -2126,16 +2144,19 @@ endmodule
     });
   });
 
+  setupLayoutInspector(downloadLayout, () => canvasRevision);
+
   // Export Layout
-  async function downloadLayout(route, filename, options) {
+  async function downloadLayout(route, filename, options = {}) {
     let objectUrl;
+    const headers = { "X-Layout-Revision": canvasRevision, ...options.headers };
     try {
-      const response = await fetch(route, options);
+      const response = await fetch(route, { ...options, headers });
       if (response.headers.get("content-type")?.includes("application/json")) {
         const result = await response.json();
         if (route === "/export_layout" && result.can_lower_wires) {
           if (confirm("FGL v2 does not support upper wires above empty tiles. Move these wires down in the exported copy only?")) {
-            return downloadLayout("/export_layout?lower_wires=1", filename);
+            return downloadLayout("/export_layout?lower_wires=1", filename, { headers });
           }
           throw new Error("FGL export cancelled. The layout is unchanged.");
         }
@@ -2164,6 +2185,9 @@ endmodule
     "export-fgl-layout-button": ["/export_layout", "layout.fgl"],
     "export-dot-layout-button": ["/export_dot_layout", "layout.dot"],
     "export-qca-layout-button": ["/export_qca_layout", "layout_qca.svg"],
+    "export-mol-qca-layout-button": ["/export_mol_qca_layout", "layout_mol_qca.svg"],
+    "export-qcadesigner-button": ["/export_qca_layout?format=qca", "layout_qca.qca"],
+    "export-siqad-button": ["/export_sidb_layout?format=sqd", "layout_sidb.sqd"],
     "export-sidb-layout-button": ["/export_sidb_layout", "layout_sidb.svg"],
   };
   $(Object.keys(exportFormats).map((id) => `#${id}`).join(",")).on("click", async function () {
@@ -2245,7 +2269,7 @@ endmodule
         success: (data) => {
           $("#import-button").prop("disabled", false); // Re-enable button
           if (data.success) {
-            updateLayout(data.layoutDimensions, data.gates);
+            updateLayout(data);
             updateMessageArea("Layout imported successfully.", "success");
           } else {
             updateMessageArea(
@@ -2268,12 +2292,14 @@ endmodule
   });
 
   function loadLayout() {
+    const revision = canvasRevision;
     $.ajax({
       url: "/get_layout",
       type: "GET",
       success: (data) => {
+        if (revision !== canvasRevision) return;
         if (data.success) {
-          updateLayout(data.layoutDimensions, data.gates);
+          updateLayout(data);
 
           updateMessageArea("Layout loaded successfully.", "success");
         } else {
@@ -2285,7 +2311,7 @@ endmodule
       },
       error: (jqXHR, textStatus, errorThrown) => {
         updateMessageArea(
-          "Error communicating with the server: " + errorThrown,
+          jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
           "danger",
         );
       },

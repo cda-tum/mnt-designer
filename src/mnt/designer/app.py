@@ -23,11 +23,13 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from mnt.designer import design_rules, plane, sidb_design
 from mnt.pyfiction.layouts import cartesian_gate_layout, layout_input_port, obstructions
 from mnt.pyfiction.layouts.io import fgl_parsing_error, read_fgl_layout, write_dot_layout, write_fgl_layout
+from mnt.pyfiction.mol_qca.io import write_mol_qca_layout_svg
 from mnt.pyfiction.networks import technology_network
 from mnt.pyfiction.networks.io import read_network
 from mnt.pyfiction.physical_design import (
     apply_bestagon_library,
     apply_qca_one_library,
+    apply_sim7_mol_library,
     gold_cost_objective,
     gold_effort_mode,
     graph_oriented_layout_design,
@@ -38,9 +40,16 @@ from mnt.pyfiction.physical_design import (
     wiring_reduction,
 )
 from mnt.pyfiction.physical_design.path_finding import a_star
-from mnt.pyfiction.qca.io import write_qca_layout_svg
-from mnt.pyfiction.sidb.io import write_sidb_layout_svg
-from mnt.pyfiction.verification import eq_type, equivalence_checking, equivalence_checking_stats, gate_level_drvs
+from mnt.pyfiction.qca.io import write_qca_layout, write_qca_layout_svg
+from mnt.pyfiction.sidb.io import sidb_lattice_mode, write_sidb_layout_svg, write_sqd_layout
+from mnt.pyfiction.verification import (
+    count_gate_types,
+    critical_path_length_and_throughput,
+    eq_type,
+    equivalence_checking,
+    equivalence_checking_stats,
+    gate_level_drvs,
+)
 
 try:
     from mnt.pyfiction.physical_design import exact
@@ -76,7 +85,42 @@ sidb_design_lock = threading.Lock()
 # Only the latest native update lives here, and only while its POST is running.
 _progress = {}
 _layout_writers = set()
+_layout_revisions = {}
 _state_lock = threading.Lock()
+
+
+def _layout_conflict(session_id):
+    """Check under _state_lock before starting an edit or taking a snapshot."""
+    if session_id in _layout_writers:
+        return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
+    expected = request.headers.get("X-Layout-Revision")
+    if expected is not None and expected != _layout_revisions.get(session_id, "empty"):
+        return jsonify(success=False, error="The layout changed in another tab. Reload the page to refresh it."), 409
+    return None
+
+
+def _layout_updated(**details):
+    """Publish a revision only when a writer commits a change."""
+    revision = uuid.uuid4().hex
+    _layout_revisions[session["session_id"]] = revision
+    return jsonify(success=True, revision=revision, **details)
+
+
+def _with_layout_snapshot(view):
+    """Read the layout and its revision together, then release the lock for expensive operations."""
+
+    @wraps(view)
+    def snapshot(**kwargs):
+        session_id = session.get("session_id")
+        with _state_lock:
+            if conflict := _layout_conflict(session_id):
+                return conflict
+            layout = layouts.get(session_id)
+            revision = _layout_revisions.get(session_id, "empty")
+            copy = layout.clone() if layout is not None else None
+        return view(copy, revision, **kwargs)
+
+    return snapshot
 
 
 def _edits_layout(view):
@@ -86,8 +130,8 @@ def _edits_layout(view):
     def exclusive(**kwargs):
         session_id = session["session_id"]
         with _state_lock:
-            if session_id in _layout_writers:
-                return jsonify(success=False, error="Wait for the current layout operation to finish."), 409
+            if conflict := _layout_conflict(session_id):
+                return conflict
             _layout_writers.add(session_id)
         try:
             return view(**kwargs)
@@ -100,10 +144,10 @@ def _edits_layout(view):
 
 def _with_progress(view):
     @wraps(view)
-    def tracked():
+    def tracked(*args):
         run_id = request.headers.get("X-Progress-ID")
         if run_id is None:
-            return view(on_progress=None)
+            return view(*args, on_progress=None)
         if not re.fullmatch("[0-9a-f]{32}", run_id):
             return jsonify(success=False, error="Invalid progress ID."), 400
         key = (session["session_id"], run_id)
@@ -118,7 +162,7 @@ def _with_progress(view):
                 _progress[key] = {"task": task, "completed": completed, "total": total}
 
         try:
-            return view(on_progress=update)
+            return view(*args, on_progress=update)
         finally:
             with _state_lock:
                 del _progress[key]
@@ -195,8 +239,10 @@ def create_layout(reset):
             _, maximum = layout.bounding_box()
             if maximum is not None and (maximum.x >= width or maximum.y >= height):
                 return jsonify({"success": False, "error": "Layout dimensions would hide existing gates."}), 400
+            if (layout.width(), layout.height()) == (width, height):
+                return jsonify(success=True, revision=_layout_revisions.get(session_id, "empty"))
             layout.resize(extent)
-        return jsonify({"success": True})
+        return _layout_updated()
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -355,12 +401,9 @@ def place_gate():
             layout.create_buf(lower, (x, y, 0))
             layout.create_buf(upper, (x, y, 1))
 
-        return jsonify(
-            {
-                "success": True,
-                "updateFirstBufToFanout": len(sources) >= 1 and layout.fanout_size(sources[0]) == 2,
-                "updateSecondBufToFanout": len(sources) == 2 and layout.fanout_size(sources[1]) == 2,
-            }
+        return _layout_updated(
+            updateFirstBufToFanout=len(sources) >= 1 and layout.fanout_size(sources[0]) == 2,
+            updateSecondBufToFanout=len(sources) == 2 and layout.fanout_size(sources[1]) == 2,
         )
     except RequestEntityTooLarge:
         raise
@@ -386,7 +429,7 @@ def delete_gate():
                 found = True
         if not found:
             return jsonify({"success": False, "error": "Gate not found at the specified position."})
-        return jsonify({"success": True})
+        return _layout_updated()
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -454,13 +497,7 @@ def connect_gates():
             layout.connect(source, port)
             coordinates = [(sx, sy), (tx, ty)]
 
-        return jsonify(
-            {
-                "success": True,
-                "updateBufToFanout": layout.fanout_size(source) == 2,
-                "path": coordinates,
-            }
-        )
+        return _layout_updated(updateBufToFanout=layout.fanout_size(source) == 2, path=coordinates)
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -500,7 +537,7 @@ def move_gate():
                     layout.disconnect(layout_input_port(node, index))
             layout.move_object(node, (tx, ty, z))
 
-        return jsonify({"success": True, "updateGateType": data["source_gate_type"] == "fanout"})
+        return _layout_updated(updateGateType=data["source_gate_type"] == "fanout")
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -508,10 +545,9 @@ def move_gate():
 
 
 @app.route("/check_design_rules", methods=["POST"])
-def check_design_rules():
+@_with_layout_snapshot
+def check_design_rules(layout, _revision):
     try:
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
@@ -522,14 +558,14 @@ def check_design_rules():
 
 
 @app.route("/check_equivalence", methods=["POST"])
+@_with_layout_snapshot
 @_with_source
-def check_equivalence(network):
+def check_equivalence(layout, _revision, network):
     try:
         session_id = session.get("session_id")
         if not session_id:
             return jsonify({"success": False, "error": "Session not found."}), 400
 
-        layout = layouts.get(session_id)
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."}), 404
 
@@ -597,11 +633,9 @@ def _send_layout_file(layout, writer, filename, mimetype, *params, **options):
 
 
 @app.route("/export_layout", methods=["GET"])
-def export_layout():
+@_with_layout_snapshot
+def export_layout(layout, _revision):
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
-
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
@@ -615,7 +649,6 @@ def export_layout():
                         "can_lower_wires": True,
                     }
                 ), 422
-            layout = layout.clone()
             for wire, tile in unpaired:
                 layout.move_object(wire, tile)
         return _send_layout_file(layout, write_fgl_layout, "layout.fgl", "application/fgl")
@@ -631,11 +664,9 @@ def export_layout():
 
 
 @app.route("/export_dot_layout", methods=["GET"])
-def export_dot_layout():
+@_with_layout_snapshot
+def export_dot_layout(layout, _revision):
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
-
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
@@ -645,55 +676,114 @@ def export_dot_layout():
         return _internal_error_response()
 
 
-@app.route("/export_qca_layout", methods=["GET"])
-def export_qca_layout():
+@app.get("/layout_report")
+@_with_layout_snapshot
+def layout_report(layout, revision):
+    """Calculate timing on demand, leaving unfinished layouts available for inspection."""
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
-
-        if not layout:
-            return jsonify({"success": False, "error": "Layout not found."})
-
-        try:
-            cell_level_layout = apply_qca_one_library(layout)
-        except (ValueError, OverflowError):
-            return jsonify(
-                {"success": False, "error": "QCA ONE cannot map this layout. Check gate types and orientations."}
-            ), 422
-        return _send_layout_file(cell_level_layout, write_qca_layout_svg, "layout_qca.svg", "image/svg+xml")
-
+        if layout is None or layout.is_empty():
+            return jsonify(success=False, error="Place or import a circuit first."), 404
+        counts = count_gate_types(layout)
+        gates = {
+            "AND": counts.num_and2,
+            "OR": counts.num_or2,
+            "NOT": counts.num_inv,
+            "NAND": counts.num_nand2,
+            "NOR": counts.num_nor2,
+            "XOR": counts.num_xor2,
+            "XNOR": counts.num_xnor2,
+        }
+        gates["Other"] = layout.num_gates() - sum(gates.values())
+        _, errors = gate_level_drvs(layout)
+        path = cycles = None
+        if not errors and layout.num_pos():
+            try:
+                path, cycles = critical_path_length_and_throughput(layout)
+            except ValueError:
+                # The timing analysis also requires complete, acyclic output paths.
+                pass
+        return jsonify(
+            success=True,
+            revision=revision,
+            clocking=layout.get_clocking_scheme_name(),
+            width=layout.width(),
+            height=layout.height(),
+            inputs=layout.num_pis(),
+            outputs=layout.num_pos(),
+            gates={name: count for name, count in gates.items() if count},
+            wires=layout.num_wires(),
+            fanouts=counts.num_fanout,
+            crossings=layout.num_crossings(),
+            criticalPath=path,
+            cyclesPerResult=cycles,
+            errors=errors,
+        )
     except Exception:
         return _internal_error_response()
 
 
-@app.route("/export_sidb_layout", methods=["GET"])
-def export_sidb_layout():
+@app.get("/export_qca_layout", defaults={"technology": "qca"})
+@app.get("/export_mol_qca_layout", defaults={"technology": "mol_qca"})
+@app.get("/export_sidb_layout", defaults={"technology": "sidb"})
+@_with_layout_snapshot
+def export_cell_layout(layout, _revision, technology):
+    """Use the same library for the preview and the corresponding native export."""
+    file_format = request.args.get("format", "svg")
+    preview = request.args.get("preview") == "1"
+    output = {
+        ("qca", "svg"): (write_qca_layout_svg, "layout_qca.svg"),
+        ("qca", "qca"): (write_qca_layout, "layout_qca.qca"),
+        ("mol_qca", "svg"): (write_mol_qca_layout_svg, "layout_mol_qca.svg"),
+        ("sidb", "svg"): (write_sidb_layout_svg, "layout_sidb.svg"),
+        ("sidb", "sqd"): (write_sqd_layout, "layout_sidb.sqd"),
+    }.get((technology, file_format))
+    if output is None or (preview and file_format != "svg"):
+        return jsonify(success=False, error="Unsupported file format for this technology."), 400
+    writer, filename = output
+
     try:
-        session_id = session.get("session_id")
-        layout = layouts.get(session_id)
+        if layout is None or layout.is_empty():
+            return jsonify(success=False, error="Place or import a circuit first."), 404
+        if gate_level_drvs(layout)[1]:
+            return jsonify(success=False, error="Resolve design rule errors before exporting cells."), 422
+        options = {}
+        if technology == "sidb":
+            if not layout.is_clocking_scheme("2DDWAVE"):
+                return jsonify(success=False, error="Bestagon needs 2DDWave clocking. Try QCA or molecular QCA."), 422
+            cells = apply_bestagon_library(hexagonalization(layout))
+            count = cells.num_dots()
+            if preview:
+                # Drawing every empty lattice site can dwarf the actual circuit.
+                options = {"lattice_mode": sidb_lattice_mode.HIDE_LATTICE, "sidb_size": 1.15}
+        elif technology == "mol_qca":
+            cells = apply_sim7_mol_library(layout)
+            count = cells.num_cells()
+        else:
+            cells = apply_qca_one_library(layout)
+            count = cells.num_cells()
 
-        if not layout:
-            return jsonify({"success": False, "error": "Layout not found."})
-
-        try:
-            cell_level_layout = apply_bestagon_library(hexagonalization(layout))
-        except (ValueError, OverflowError):
+        if preview and count > 10_000:
             return jsonify(
-                {
-                    "success": False,
-                    "error": "Bestagon needs a 2DDWave layout with supported gate types and orientations.",
-                }
+                success=False, error="Preview exceeds 10,000 cells. Use Export to save the full layout."
             ), 422
-
-        return _send_layout_file(cell_level_layout, write_sidb_layout_svg, "layout_sidb.svg", "image/svg+xml")
-
+        mimetype = "image/svg+xml" if file_format == "svg" else "application/octet-stream"
+        response = _send_layout_file(cells, writer, filename, mimetype, **options)
+        response.headers["X-Cell-Count"] = str(count)
+        return response
+    except (ValueError, OverflowError):
+        library = {"qca": "QCA ONE", "mol_qca": "SIM(7)", "sidb": "Bestagon"}[technology]
+        return jsonify(
+            success=False,
+            error=f"{library} cannot map this layout. Check gate types, orientations and clocking.",
+        ), 422
     except Exception:
         return _internal_error_response()
 
 
 @app.route("/design_sidb_layout", methods=["POST"])
+@_with_layout_snapshot
 @_with_progress
-def design_sidb_layout(on_progress):
+def design_sidb_layout(layout, _revision, on_progress):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "Expected JSON gate-design settings."}), 400
@@ -732,7 +822,6 @@ def design_sidb_layout(on_progress):
     if type(base) is not int or base not in (2, 3):
         return jsonify({"success": False, "error": "Choose 2 or 3 charge states."}), 400
 
-    layout = layouts.get(session.get("session_id"))
     if layout is None or not layout.num_pis() or not layout.num_pos():
         return jsonify({"success": False, "error": "Create a connected layout with inputs and outputs first."}), 400
     if not sidb_design_lock.acquire(blocking=False):
@@ -804,12 +893,9 @@ def import_layout():
 
         # Valid FGL can contain gates that the editor cannot render.
         try:
-            dimensions, gates = get_layout_information(layout)
+            return _store_layout(layout)
         except ValueError:
             return jsonify(success=False, error="This layout contains gates Designer cannot display."), 422
-
-        layouts[session["session_id"]] = layout
-        return jsonify(success=True, layoutDimensions=dimensions, gates=gates)
 
     except RequestEntityTooLarge:
         raise
@@ -818,16 +904,15 @@ def import_layout():
 
 
 @app.route("/get_layout", methods=["GET"])
-def get_layout():
+@_with_layout_snapshot
+def get_layout(layout, revision):
     try:
-        session_id = session["session_id"]
-        layout = layouts.get(session_id)
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
         # Extract layout data
         layout_dimensions, gates = get_layout_information(layout)
-        return jsonify({"success": True, "layoutDimensions": layout_dimensions, "gates": gates})
+        return jsonify(success=True, revision=revision, layoutDimensions=layout_dimensions, gates=gates)
     except Exception:
         return _internal_error_response()
 
@@ -921,7 +1006,7 @@ def _store_layout(layout, *, source=None, **details):
                 success=False, error="Verilog changed during placement. Reload the page before trying again."
             ), 409
         layouts[session_id] = layout
-    return jsonify(success=True, layoutDimensions=dimensions, gates=gates, **details)
+    return _layout_updated(layoutDimensions=dimensions, gates=gates, **details)
 
 
 def _placement_error(network, max_nodes):
@@ -1014,12 +1099,32 @@ def apply_gold(on_progress, network):
             return jsonify(success=False, error=error)
 
         data = request.json
+        if not isinstance(data, dict):
+            return jsonify(success=False, error="GOLD parameters must be a JSON object."), 400
         mode = data.get("mode")
         if mode not in ("HIGH_EFFICIENCY", "HIGH_EFFORT", "HIGHEST_EFFORT"):
             return jsonify({"success": False, "error": f"Unknown mode: {mode}."})
         cost = data.get("cost")
         if cost not in ("AREA", "WIRES", "CROSSINGS", "ACP"):
             return jsonify({"success": False, "error": f"Unknown cost objective: {cost}."})
+
+        seed = data.get("seed")
+        if "seed" in data and (type(seed) is not int or not 0 <= seed <= 4294967295):
+            return jsonify(success=False, error="Use an integer seed between 0 and 4294967295."), 400
+        # The native limit (2**20 per gap) could exhaust the canvas on the inputs alone.
+        spacing = data.get("tiles_to_skip_between_pis", 0)
+        pins = network.num_pis()
+        max_spacing = (10_000 - pins) // max(1, pins - 1)
+        if type(spacing) is not int or not 0 <= spacing <= max_spacing:
+            return jsonify(
+                success=False, error=f"Choose 0 to {max_spacing} empty tiles between inputs for this network."
+            ), 400
+        vary_spacing = data.get("randomize_tiles_to_skip_between_pis", False)
+        straight = data.get("straight_inverters", False)
+        if type(vary_spacing) is not bool or type(straight) is not bool:
+            return jsonify(success=False, error="Use true or false for spacing variation and straight inverters."), 400
+        if vary_spacing and not spacing:
+            return jsonify(success=False, error="Choose a positive input spacing before varying it."), 400
 
         layout = graph_oriented_layout_design(
             network,
@@ -1031,6 +1136,10 @@ def apply_gold(on_progress, network):
             planar=bool(data.get("planar")),
             return_first=bool(data.get("return_first")),
             enable_multithreading=bool(data.get("enable_multithreading")),
+            seed=seed,
+            straight_inverters=straight,
+            tiles_to_skip_between_pis=spacing,
+            randomize_tiles_to_skip_between_pis=vary_spacing,
         )
         if layout:
             return _store_layout(layout, source=network)
@@ -1073,6 +1182,7 @@ def apply_exact(on_progress, network):
         limits = {
             "upper_bound_x": 65535,
             "upper_bound_y": 65535,
+            "upper_bound_area": 65535,
             "num_threads": (1 << (8 * struct.calcsize("P"))) - 1,
             "timeout": 4294967295,
         }
@@ -1082,11 +1192,17 @@ def apply_exact(on_progress, network):
             maximum = limits[name]
             if type(value) is not int or not 1 <= value <= maximum:
                 return jsonify({"success": False, "error": f"{name} must be an integer between 1 and {maximum}."}), 400
+        fixed_size = data.get("fixed_size", False)
+        if type(fixed_size) is not bool:
+            return jsonify(success=False, error="Use true or false for fixed size."), 400
+        both_axes = "upper_bound_x" in options and "upper_bound_y" in options
+        if fixed_size and "upper_bound_area" not in options and not both_axes:
+            return jsonify(success=False, error="For a fixed size, set the area or both dimensions."), 400
         layout = exact(
             network,
             on_progress=on_progress,
             scheme="2DDWave",
-            fixed_size=bool(data.get("fixed_size", False)),
+            fixed_size=fixed_size,
             crossings=bool(data.get("crossings", True)),
             border_io=bool(data.get("border_io", True)),
             straight_inverters=bool(data.get("straight_inverters", False)),

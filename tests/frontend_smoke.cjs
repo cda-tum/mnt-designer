@@ -11,11 +11,13 @@ for (const missing of ["ace", "ace/theme/chrome", "ace/mode/verilog", null]) {
     document: { querySelector: () => ({ content: "session-token" }) },
     $: Object.assign(() => ({ ready: (callback) => callback() }), {
       ajaxPrefilter(callback) {
-        for (const [type, crossDomain, expected] of [["POST", false, 2], ["GET", false, 0], ["POST", true, 0]]) {
+        for (const [type, crossDomain, expected] of [["POST", false, 3], ["GET", false, 0], ["POST", true, 0]]) {
           const headers = [];
           callback({ type, crossDomain }, {}, { setRequestHeader: (...args) => headers.push(args) });
           assert.equal(headers.length, expected);
-          if (expected) assert.deepEqual(headers, [["X-CSRF-Token", "session-token"], ["X-Source-Revision", "empty"]]);
+          if (expected) assert.deepEqual(headers, [
+            ["X-CSRF-Token", "session-token"], ["X-Layout-Revision", "empty"], ["X-Source-Revision", "empty"],
+          ]);
         }
       },
     }), started: false,
@@ -173,6 +175,21 @@ for (const [name, start, end] of [
     assert.equal(params.upper_bound_x, 1000, "only optional blank bounds use the default");
     assert.equal(params.upper_bound_y, 1000);
     assert.equal(params.timeout, 1000, "valid timeouts must be preserved");
+    assert.equal(params.upper_bound_area, undefined);
+    values["#exact-upper-bound-area"] = "24";
+    callback();
+    assert.equal(JSON.parse(request.data).upper_bound_area, 24);
+  } else if (name === "gold") {
+    assert.equal(JSON.parse(request.data).seed, undefined);
+    values["#gold-seed"] = "0";
+    values["#gold-input-spacing"] = "2";
+    values["#gold-vary-spacing:checked"] = values["#gold-straight-inverters:checked"] = "true";
+    callback();
+    const params = JSON.parse(request.data);
+    assert.equal(params.seed, 0);
+    assert.equal(params.tiles_to_skip_between_pis, 2);
+    assert.equal(params.randomize_tiles_to_skip_between_pis, true);
+    assert.equal(params.straight_inverters, true);
   }
 }
 console.log("PASS: algorithm forms validate before submitting and preserve optional Exact defaults");
@@ -237,6 +254,7 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
 console.log("PASS: data-mapped rendering preserves wire orientation, cleared tiles, and gate names");
 
 const exportCode = source.slice(source.indexOf("  // Export Layout"), source.indexOf("  // Trigger file input when the import button is clicked"));
+context.canvasRevision = "rendered-layout";
 context.window = { location: { href: "/designer" } };
 context.updateMessageArea = (message, type) => { statuses.message = message; statuses.type = type; };
 vm.runInContext(exportCode, context);
@@ -244,8 +262,9 @@ const exportClick = handlers[Object.keys(handlers).find((key) => key.includes("#
 context.subject.replaceEditorCode("unsaved circuit");
 (async () => {
   for (const jsonError of [true, false]) {
-    context.fetch = async (route) => {
+    context.fetch = async (route, options) => {
       assert.equal(route, "/export_qca_layout");
+      assert.equal(options.headers["X-Layout-Revision"], "rendered-layout");
       return { ok: jsonError, status: jsonError ? 200 : 500, headers: { get: () => jsonError ? "application/json" : "text/html" }, json: async () => ({ error: "Unsupported layout" }) };
     };
     const button = { id: "export-qca-layout-button", disabled: false };
@@ -274,7 +293,7 @@ context.subject.replaceEditorCode("unsaved circuit");
       running = true;
       return { id: "run-id", stop() { running = false; } };
     },
-    csrfToken: "session-token",
+    csrfToken: "session-token", canvasRevision: "rendered-layout",
     $: (selector) => ({
       on(_event, callback) {
         if (selector === "#sidb-gate-design-form") submit = callback;

@@ -1,0 +1,47 @@
+<div class="modal" id="inspectorModal" tabindex="-1" aria-labelledby="inspector-title" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title" id="inspector-title">Layout inspector</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body inspector-body">
+        <div class="cell-panel">
+          <div class="cell-picker" role="group" aria-label="Cell technology">
+            <button type="button" data-technology="qca" aria-pressed="true">QCA</button>
+            <button type="button" data-technology="mol_qca" aria-pressed="false">Molecular QCA</button>
+            <button type="button" data-technology="sidb" aria-pressed="false">SiDB</button>
+          </div>
+          <div class="cell-stage">
+            <div id="cell-viewport" tabindex="0" role="region" aria-label="Cell preview. Scroll to pan when zoomed in.">
+              <img id="cell-preview" alt="" draggable="false" hidden />
+            </div>
+            <p id="cell-message" role="status"></p>
+          </div>
+          <div class="cell-caption">
+            <span id="cell-count" aria-live="polite"></span>
+            <div role="group" aria-label="Preview zoom">
+              <button type="button" class="btn btn-quiet" id="cell-out" aria-label="Zoom out"><i class="fas fa-minus" aria-hidden="true"></i></button>
+              <button type="button" class="btn btn-quiet" id="cell-fit">Fit</button>
+              <button type="button" class="btn btn-quiet" id="cell-in" aria-label="Zoom in"><i class="fas fa-plus" aria-hidden="true"></i></button>
+            </div>
+          </div>
+        </div>
+        <section class="layout-report" aria-label="Gate-level analysis">
+          <h3>Gate layout</h3>
+          <dl id="layout-counts"></dl>
+          <h3>Timing</h3>
+          <dl id="layout-timing"></dl>
+          <p id="timing-note"></p>
+          <h3 id="mix-title">Logic gates</h3>
+          <div id="gate-mix"></div>
+        </section>
+      </div>
+      <div class="modal-footer" hidden>
+        <span id="cell-export-status" role="status"></span>
+        <button type="button" id="cell-native" class="btn btn-secondary" hidden></button>
+        <a id="cell-svg" class="btn btn-primary"><i class="fas fa-download" aria-hidden="true"></i> Save SVG</a>
+      </div>
+    </div>
+  </div>
+</div>

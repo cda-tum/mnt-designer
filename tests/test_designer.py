@@ -23,6 +23,9 @@ EXPORTS = {
     "/export_dot_layout": "layout.dot",
     "/export_qca_layout": "layout_qca.svg",
     "/export_sidb_layout": "layout_sidb.svg",
+    "/export_mol_qca_layout": "layout_mol_qca.svg",
+    "/export_qca_layout?format=qca": "layout_qca.qca",
+    "/export_sidb_layout?format=sqd": "layout_sidb.sqd",
 }
 
 
@@ -178,11 +181,14 @@ def test_exports_and_fgl_roundtrip(placed, tmp_path, monkeypatch):
         if filename.endswith(".svg"):
             assert response.mimetype == "image/svg+xml"
             assert ElementTree.fromstring(response.data).tag.endswith("svg")
+    assert b"QCADCell" in exports["/export_qca_layout?format=qca"]
+    assert ElementTree.fromstring(exports["/export_sidb_layout?format=sqd"]).tag == "siqad"
+    assert placed.get("/export_qca_layout?format=sqd").status_code == 400
     assert not list(tmp_path.iterdir())
     post(placed, "/reset_layout", {"x": 2, "y": 2})
     imported = placed.post("/import_layout", data={"file": (io.BytesIO(exports["/export_layout"]), "example.fgl")})
     assert imported.get_json()["success"]
-    assert placed.get("/get_layout").get_json() == original
+    assert placed.get("/get_layout").get_json() == original | {"revision": imported.get_json()["revision"]}
 
 
 def test_unsupported_fgl_gate_preserves_layout(placed, tmp_path):
@@ -760,11 +766,18 @@ def test_upper_only_wire_feeds_new_consumers(client, consumer, upper_key):
 
 
 @pytest.mark.parametrize("multithreading", [False, True])
-def test_gold_forwards_multithreading(placed, monkeypatch, multithreading):
+def test_gold_forwards_search_options(placed, monkeypatch, multithreading):
     run_gold = designer.graph_oriented_layout_design
+    options = {
+        "seed": 0 if multithreading else 4294967295,
+        "straight_inverters": True,
+        "tiles_to_skip_between_pis": 1,
+        "randomize_tiles_to_skip_between_pis": True,
+    }
 
     def capture(network, **params):
         assert params["enable_multithreading"] is multithreading
+        assert options.items() <= params.items()
         return run_gold(network, **params)
 
     monkeypatch.setattr(designer, "graph_oriented_layout_design", capture)
@@ -779,9 +792,27 @@ def test_gold_forwards_multithreading(placed, monkeypatch, multithreading):
             "planar": True,
             "cost": "AREA",
             "enable_multithreading": multithreading,
+            **options,
         },
     )
     assert result["gates"]
+
+
+def test_gold_rejects_invalid_search_options(placed):
+    original = placed.get("/get_layout").get_json()
+    params = {"mode": "HIGH_EFFORT", "cost": "AREA", "timeout": 1000, "num_vertex_expansions": 4}
+    for invalid in (
+        {"seed": True},
+        {"seed": -1},
+        {"seed": 2**32},
+        {"straight_inverters": "false"},
+        {"tiles_to_skip_between_pis": 1.5},
+        {"tiles_to_skip_between_pis": 10000},
+        {"randomize_tiles_to_skip_between_pis": True},
+    ):
+        response = placed.post("/apply_gold", json=params | invalid)
+        assert response.status_code == 400
+        assert placed.get("/get_layout").get_json() == original
 
 
 def test_zero_relocations_is_forwarded(placed, monkeypatch):
@@ -796,6 +827,11 @@ def test_exact_defaults_and_unavailable_solver(placed, monkeypatch):
     if designer.exact is not None:
         assert post(placed, "/apply_exact", {"timeout": 5000})["gates"]
         assert post(placed, "/check_equivalence")["equivalence"] in {"STRONG", "WEAK"}
+        limits = {"fixed_size": True, "timeout": 5000}
+        assert placed.post("/apply_exact", json=limits).status_code == 400
+        for area in (6, 12):
+            result = post(placed, "/apply_exact", dict(limits, upper_bound_area=area, upper_bound_x=2, upper_bound_y=4))
+            assert result["layoutDimensions"] == {"x": 2, "y": min(area, 8) // 2}
         response = placed.post("/apply_exact", json=[1])
         assert response.status_code == 400
         assert "JSON object" in response.get_json()["error"]
@@ -808,6 +844,7 @@ def test_exact_defaults_and_unavailable_solver(placed, monkeypatch):
     [
         ("upper_bound_x", 65535),
         ("upper_bound_y", 65535),
+        ("upper_bound_area", 65535),
         ("num_threads", (1 << (8 * struct.calcsize("P"))) - 1),
         ("timeout", 4294967295),
     ],

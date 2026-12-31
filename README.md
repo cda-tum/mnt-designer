@@ -105,6 +105,25 @@ $ mnt-designer --port 5053 --no-browser
 Long operations show elapsed time and native progress. Counts apply to the current stage and may restart for each
 SiDB gate. A moving bar indicates that the algorithm does not know the total yet.
 
+### Solver controls
+
+**Exact** accepts an area limit in tiles alongside the width and height limits. With fixed size enabled, the solver
+uses the smaller of the area limit and width × height. Set only the area to let Exact choose an aspect ratio.
+
+**GOLD** accepts a seed for repeating random choices. Leave it blank for a fresh seed. Time limits and multithreading
+can affect the result. Under **Advanced placement**, reserve empty tiles between primary inputs, allow one fewer
+tile per gap, or require straight inverters. The inputs and their gaps must fit within 10,000 tiles.
+
+## Inspect and export layouts
+
+Select **Inspect** beside the layout dimensions to see the gate counts, critical path (including wires and
+terminals) and cycles per result. You can inspect the gate counts even while a layout is unfinished.
+
+Switch between **QCA ONE**, **molecular QCA (SIM(7))** and **SiDB (Bestagon)** to zoom in and save the drawing
+as SVG. Bestagon requires 2DDWave clocking. Previews support up to 10,000 mapped cells and omit empty SiDB
+lattice sites. Use **Export** for larger layouts or an SVG with the full lattice. QCADesigner (`.qca`) and
+SiQAD (`.sqd`) files are available from either menu.
+
 ## FGL compatibility
 
 Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design
