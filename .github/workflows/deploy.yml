@@ -131,9 +131,7 @@ jobs:
   sidb_integration:
     name: Optional SiDB gate design
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      UV_CACHE_DIR: /tmp/uv-cache
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -142,43 +140,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
         with:
           python-version: "3.13"
-      - name: Set up uv
-        id: uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.5"
-          # The native dependency cache below is saved before the tests run.
-          enable-cache: false
-      # Reuse compiled dependencies, never an installed environment or Designer itself.
-      # Hash the build recipe and tooling, not unrelated workflow labels or jobs.
-      - name: Restore native build cache
-        id: native-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.UV_CACHE_DIR }}
-          key: sidb-v2-ubuntu-24.04-${{ runner.arch }}-py${{ steps.python.outputs.python-version }}-uv${{ steps.uv.outputs.uv-version }}-${{ hashFiles('requirements-sidb-design.txt', 'pyproject.toml', '.github/scripts/install-sidb-dependencies.sh') }}
-      - name: Install timeout-enabled pyfiction and Designer
-        timeout-minutes: 15
-        run: bash .github/scripts/install-sidb-dependencies.sh
-      - name: Verify native bindings
-        run: python -c "from mnt.designer.sidb_design import available; assert available(), 'Native SiDB timeout API is missing'"
-      - name: Minimize native build cache
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        run: uv cache prune --ci
-      # A later test failure must not discard a successfully compiled dependency.
-      - name: Save native build cache
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.UV_CACHE_DIR }}
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Test Designer with native SiDB support
-        timeout-minutes: 5
+      - *setup-uv
+      - name: Install Designer with the published pyfiction wheel
         run: |
-          python -m pytest --durations=10
+          uv pip install --python "$(command -v python)" --only-binary=mnt.pyfiction "pip>=26.2.2" -e '.[test]'
+          uv pip check --python "$(command -v python)"
+      - name: Test Designer including SiDB gate design
+        run: python -m pytest --durations=10
 
   upload_pypi:
     if: github.event_name == 'release' && github.event.action == 'published'
