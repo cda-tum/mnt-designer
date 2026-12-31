@@ -269,6 +269,22 @@ def _clock_grid(layout):
     }
 
 
+def _can_crop(layout):
+    if any(not layout.is_within_bounds(tile) for tile in layout.obstructed_coordinates()):
+        return False
+    if any(not layout.is_within_bounds(tile) for edge in layout.obstructed_connections() for tile in edge):
+        return False
+    # pyfiction exposes no list of overrides or holds. Its FGL writer validates
+    # their bounds without walking a potentially huge grid of empty tiles.
+    if not layout.is_regularly_clocked() or layout.num_se():
+        with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
+            try:
+                write_fgl_layout(layout, str(Path(directory) / "crop.fgl"))
+            except ValueError:
+                return False
+    return True
+
+
 @app.post("/create_layout", defaults={"reset": False})
 @app.post("/reset_layout", defaults={"reset": True})
 @_edits_layout
@@ -295,7 +311,11 @@ def create_layout(reset):
                 return jsonify(
                     success=True, revision=_layout_revisions.get(session_id, "empty"), clocking=_clock_grid(layout)
                 )
-            layout.resize(extent)
+            candidate = layout.clone()
+            candidate.resize(extent)
+            if (width < layout.width() or height < layout.height()) and not _can_crop(candidate):
+                return jsonify(success=False, error="Cannot crop clock settings, delays or routing restrictions."), 422
+            layouts[session_id] = candidate
         return _layout_updated(clocking=_clock_grid(layouts[session_id]))
     except RequestEntityTooLarge:
         raise

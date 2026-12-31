@@ -561,6 +561,20 @@ def test_custom_clocking_with_2ddwave_name_cannot_use_2ddwave_tools(client, tmp_
         assert "2DDWave" in post(client, route, {"timeout": 1000}, success=False)["error"]
 
 
+def test_resize_preserves_metadata_on_unoccupied_tiles(client):
+    layout = designer.cartesian_gate_layout((5, 5, 2), "2DDWave")
+    layout.assign_clock_number((3, 0), 2)
+    layout.assign_synchronization_element((0, 3, 1), 2)
+    layout.obstruct_coordinate((2, 2))
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+    resized = post(client, "/create_layout", {"x": 4, "y": 4})
+    for width, height in ((3, 4), (4, 3)):
+        post(client, "/create_layout", {"x": width, "y": height}, success=False)
+    assert client.get("/get_layout").get_json()["revision"] == resized["revision"]
+    assert client.get("/export_layout").status_code == 200
+
+
 def test_sparse_custom_clock_resize_cannot_allocate_an_unbounded_map(client):
     layout = designer.cartesian_gate_layout((2, 2), "OPEN")
     layout.assign_clock_number((0, 1), 2)
