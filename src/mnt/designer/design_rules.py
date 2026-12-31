@@ -3,7 +3,7 @@
 import json
 from collections import defaultdict
 
-from mnt.pyfiction.layouts import cartesian_gate_layout
+from mnt.designer.grids import GateLayout
 from mnt.pyfiction.verification import gate_level_drv_stats, gate_level_drvs
 
 _TILE_RULES = (
@@ -16,7 +16,7 @@ _TILE_RULES = (
 )
 
 
-def check_design_rules(layout: cartesian_gate_layout) -> tuple[int, int, str, list[dict[str, int | str]]]:
+def check_design_rules(layout: GateLayout) -> tuple[int, int, str, list[dict[str, int | str]]]:
     """Return native counts, a plain-text summary and the affected tiles by severity."""
     stats = gate_level_drv_stats()
     warnings, errors = gate_level_drvs(layout.clone(), statistics=stats)

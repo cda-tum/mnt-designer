@@ -60,6 +60,7 @@ a:hover { color: var(--blue-dark); }
 .workflow-group + .workflow-group { padding-left: 24px; border-left: 1px solid var(--line); }
 .workflow-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-right: 5px; }
 .workflow-group .btn { padding: 7px 11px; }
+.workflow-group .btn-secondary:disabled { opacity: 1; background: #f5f7fa; border-color: #e6e9ef; color: #788294; }
 
 .design-progress { width: 100%; color: var(--blue-dark); font-size: 13px; font-variant-numeric: tabular-nums; }
 #running-tasks .design-progress { padding: 0 4px 14px; }
@@ -96,6 +97,8 @@ a:hover { color: var(--blue-dark); }
 .dimension-field { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
 .dimension-field label { margin: 0; }
 .dimension-field input { width: 65px; min-width: 0; padding: 7px; font-size: 13px; border-color: #d9dde5; border-radius: 7px; font-variant-numeric: tabular-nums; }
+.grid-choice { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
+.grid-choice .form-select { width: auto; font-size: 13px; border-color: #d9dde5; border-radius: 7px; height: 35px; }
 .dimension-separator { color: #a0a7b3; font-size: 12px; }
 .layout-toolbar .btn { font-size: 13px; padding: 7px 10px; }
 .layout-actions { display: flex; align-items: center; gap: 7px; }
@@ -207,12 +210,12 @@ kbd { color: #515a68; background: #f0f2f6; border: 1px solid #dde2ea; border-rad
 @media (forced-colors: active) { .workspace-heading h1 { background: none; -webkit-text-fill-color: CanvasText; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 @media (min-width: 1500px) { #editor-container { min-height: 500px; } .canvas-stage, #cy { min-height: 380px; } }
-@media (min-width: 901px) and (max-width: 1279px) {
+@media (min-width: 901px) and (max-width: 1579px) {
   .workflow-label { flex-basis: 100%; }
   .workflow-group .btn { padding-inline: 8px; font-size: 13px; }
   .workflow-panel { display: grid; grid-template-columns: auto auto auto; align-items: start; }
 }
-@media (min-width: 901px) and (max-width: 1060px) {
+@media (min-width: 901px) and (max-width: 1119px) {
   .workflow-group .btn i { display: none; }
   .workflow-group .btn { padding-inline: 7px; font-size: 12px; }
 }

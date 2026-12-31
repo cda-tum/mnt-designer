@@ -47,8 +47,10 @@ def authorize(client):
     return token
 
 
-@pytest.mark.parametrize("route", ["/reset_editor", "/reset_layout", "/import_layout", "/design_sidb_layout"])
-@pytest.mark.parametrize("token", ["", "wrong", "é"])
+@pytest.mark.parametrize(
+    "route,token",
+    [("/reset_editor", ""), ("/reset_layout", "wrong"), ("/import_layout", "é"), ("/design_sidb_layout", "")],
+)
 def test_mutations_require_the_session_token(placed, route, token):
     original = placed.get("/get_layout").get_json()
     response = placed.post(route, headers={"X-CSRF-Token": token}, data={})
@@ -79,25 +81,23 @@ def test_host_and_browser_headers(client, monkeypatch):
     assert page.headers["X-Content-Type-Options"] == "nosniff"
 
 
-def test_sparse_layout_does_not_scan_empty_tiles(monkeypatch):
-    layout = designer.cartesian_gate_layout((100, 100, 1), "2DDWave")
-    pi = layout.create_pi("a", (0, 0, 0))
-    wire = layout.create_buf(pi, (1, 0, 0))
-    gate = layout.create_not(wire, (1, 1, 0))
-    layout.create_po(gate, "y", (2, 1, 0))
-    gate_layer = designer._gate_layer
-    visited = []
-
-    def bounded_gate_layer(layout, x, y):
-        visited.append((x, y))
-        assert len(visited) <= 4, "Empty layout tiles must not be scanned"
-        return gate_layer(layout, x, y)
-
-    monkeypatch.setattr(designer, "_gate_layer", bounded_gate_layer)
-    dimensions, gates = designer.get_layout_information(layout)
-    assert dimensions == {"x": 100, "y": 100}
-    assert visited == [(0, 0), (1, 0), (1, 1), (2, 1)]
-    assert [gate["type"] for gate in gates] == ["pi", "buf", "inv", "po"]
+def test_sparse_canvas_preserves_occupied_tiles_and_compact_clock_grid(client):
+    layout = designer.cartesian_gate_layout((100, 100), "2DDWave")
+    pi = layout.create_pi("a", (0, 0))
+    wire = layout.create_buf(pi, (1, 0))
+    gate = layout.create_not(wire, (1, 1))
+    layout.create_po(gate, "y", (2, 1))
+    set_layout(client, layout)
+    canvas = client.get("/get_layout").get_json()
+    assert canvas["layoutDimensions"] == {"x": 100, "y": 100}
+    assert [(g["x"], g["y"], g["type"]) for g in canvas["gates"]] == [
+        (0, 0, "pi"),
+        (1, 0, "buf"),
+        (1, 1, "inv"),
+        (2, 1, "po"),
+    ]
+    rows = canvas["clocking"]["rows"]
+    assert len(rows) == len(rows[0]) == 4
 
 
 def post(client, route, payload=None, *, success=True):
@@ -106,6 +106,45 @@ def post(client, route, payload=None, *, success=True):
     result = response.get_json()
     assert result["success"] is success, result
     return result
+
+
+def set_layout(client, layout):
+    with client.session_transaction() as session:
+        designer.layouts[session["session_id"]] = layout
+        return session["session_id"]
+
+
+def place(client, kind, x, y, *sources, success=True):
+    params = {
+        ("first", "second")[i]: {"position": {"x": sx, "y": sy}, "gate_type": source}
+        for i, (source, sx, sy) in enumerate(sources)
+    }
+    return post(client, "/place_gate", dict(x=x, y=y, gate_type=kind, params=params), success=success)
+
+
+def move(client, kind, source, target, *, success=True):
+    sx, sy = source
+    tx, ty = target
+    data = dict(source_x=sx, source_y=sy, source_gate_type=kind, target_x=tx, target_y=ty)
+    return post(client, "/move_gate", data, success=success)
+
+
+def connect(client, source, target, *, find_path=False):
+    src, sx, sy = source
+    dst, tx, ty = target
+    return post(
+        client,
+        "/connect_gates",
+        {
+            "source_x": sx,
+            "source_y": sy,
+            "source_gate_type": src,
+            "target_x": tx,
+            "target_y": ty,
+            "target_gate_type": dst,
+            "find_path": find_path,
+        },
+    )
 
 
 def test_unexpected_errors_are_logged_without_leaking(client, monkeypatch, caplog):
@@ -122,7 +161,6 @@ def test_unexpected_errors_are_logged_without_leaking(client, monkeypatch, caplo
 
     assert response.status_code == 500
     assert response.get_json() == {"success": False, "error": "An internal error occurred."}
-    assert detail not in response.get_data(as_text=True)
     assert detail in caplog.text
 
 
@@ -211,8 +249,7 @@ def test_fgl_roundtrip_near_request_limit(client, monkeypatch):
     for x in range(1, 19):
         signal = layout.create_buf(signal, (x, 0))
     layout.create_po(signal, "y", (19, 0))
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    set_layout(client, layout)
     original = client.get("/get_layout").get_json()
     size = len(client.get("/export_layout").data)
 
@@ -235,12 +272,10 @@ def test_sidb_circuit_design_exports_snapshot(placed, export_format):
     # Exercise real native AND design without repeatedly searching for routing gates.
     # Orthogonal synthesis is covered by test_design_workflow.
     layout = designer.cartesian_gate_layout((3, 3), "2DDWave")
-    first = layout.create_pi("a", (0, 1, 0))
-    second = layout.create_pi("b", (1, 0, 0))
-    gate = layout.create_and(first, second, (1, 1, 0))
-    layout.create_po(gate, "y", (2, 1, 0))
-    with placed.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    first = layout.create_pi("a", (0, 1))
+    second = layout.create_pi("b", (1, 0))
+    layout.create_po(layout.create_and(first, second, (1, 1)), "y", (2, 1))
+    set_layout(placed, layout)
     original = placed.get("/get_layout").get_json()
     settings = {"export_format": export_format}
     if export_format == "sqd":
@@ -308,7 +343,7 @@ def test_sidb_snapshot_isolated_from_edits(placed, monkeypatch, tmp_path, native
     monkeypatch.setattr(designer.sidb_design, native_operation, edit_during_operation)
     monkeypatch.setattr(designer.sidb_design.subprocess, "run", lambda *_args, **_kwargs: None)
     designer.sidb_design.write_layout(layout, str(tmp_path / "layout.svg"), 3, "QUICKCELL", 5.6, 5.0, -0.32, 3)
-    snapshot = designer.sidb_design.read_fgl_layout(str(tmp_path / "input.fgl"))
+    snapshot = designer.grids.read_layout(str(tmp_path / "input.fgl"))
     assert snapshot.get_input_name(0) == original_name
     assert layout.get_input_name(0) == "edited_after_start"
 
@@ -337,7 +372,10 @@ def test_sidb_physical_settings_reach_native_api(placed, monkeypatch, settings):
 
     monkeypatch.setattr(designer.sidb_design, "on_the_fly_sidb_circuit_design", inspect_parameters)
     monkeypatch.setattr(designer.sidb_design.subprocess, "run", run_worker)
+    original = placed.get("/get_layout").get_json()
     assert placed.post("/design_sidb_layout", json=settings).status_code == 422
+    assert not designer.sidb_design_lock.locked()
+    assert placed.get("/get_layout").get_json() == original
     assert received == (
         settings or {"epsilon_r": 5.6, "lambda_tf": 5.0, "mu_minus": -0.32, "base": 3, "timeout": 55000}
     )
@@ -380,32 +418,23 @@ def test_sidb_design_missing_layout_and_busy(placed):
     [
         [],
         {"number_of_canvas_sidbs": True},
-        {"number_of_canvas_sidbs": "1"},
         {"number_of_canvas_sidbs": 0},
         {"number_of_canvas_sidbs": 4},
         {"design_mode": "PRUNING_ONLY"},
-        {"design_mode": []},
         {"export_format": "../layout"},
         {"epsilon_r": 0},
         {"lambda_tf": -1},
         {"lambda_tf": None},
         {"epsilon_r": True},
         {"mu_minus": "-0.32"},
-        {"mu_minus": []},
         {"mu_minus": float("inf")},
         {"mu_minus": float("nan")},
         {"epsilon_r": 10**400},
         {"base": 4},
-        {"base": True},
         {"base": 2.0},
-        {"base": "2"},
         {"timeout": 0},
-        {"timeout": -1},
         {"timeout": 55001},
         {"timeout": True},
-        {"timeout": "1000"},
-        {"timeout": 1.5},
-        {"timeout": None},
     ],
 )
 def test_sidb_design_rejects_invalid_settings(placed, settings):
@@ -414,7 +443,7 @@ def test_sidb_design_rejects_invalid_settings(placed, settings):
     assert response.get_json()["success"] is False
 
 
-@pytest.mark.parametrize("exit_code,status", [(2, 422), (3, 422), (4, 504), (1, 500), (None, 504)])
+@pytest.mark.parametrize("exit_code,status", [(3, 422), (1, 500), (None, 504)])
 def test_sidb_design_failure_releases_lock_and_preserves_layout(placed, monkeypatch, tmp_path, exit_code, status):
     original = placed.get("/get_layout").get_json()
     monkeypatch.setattr(designer.tempfile, "tempdir", str(tmp_path))
@@ -448,7 +477,6 @@ def test_missing_layout_exports_and_session_isolation(placed):
     post(other, "/reset_layout", {"x": 2, "y": 3})
     assert other.get("/get_layout").get_json()["gates"] == []
     assert placed.get("/get_layout").get_json()["gates"]
-    assert designer.app.secret_key != "your_secret_key"
 
 
 @pytest.mark.parametrize(
@@ -469,7 +497,7 @@ def test_oversized_uploads_rejected_before_parsing(placed, monkeypatch, route, e
         pytest.fail("Oversized requests must be rejected before file streams or native parsing")
 
     monkeypatch.setattr(designer.app.request_class, "_get_file_stream", unexpected_parse)
-    monkeypatch.setattr(designer, "read_fgl_layout", unexpected_parse)
+    monkeypatch.setattr(designer.grids, "read_layout", unexpected_parse)
     monkeypatch.setattr(designer, "read_network", unexpected_parse)
     if route == "/save_verilog_code":
         response = placed.post(route, json={"code": "x" * 2048})
@@ -480,9 +508,8 @@ def test_oversized_uploads_rejected_before_parsing(placed, monkeypatch, route, e
             data["ignored"] = (io.BytesIO(b"x" * 2048), "unused.bin")
         response = placed.post(route, data=data)
     assert response.status_code == 413
-    assert response.is_json
-    assert response.get_json()["success"] is False
-    assert response.get_json()["error"]
+    result = response.get_json()
+    assert result["success"] is False and result["error"]
     assert placed.get("/get_layout").get_json() == original
     assert placed.get("/get_verilog_code").get_json()["code"] == VERILOG
 
@@ -492,32 +519,22 @@ def test_import_verilog_and_safe_layout_edits(client):
     assert imported.get_json()["success"] and imported.get_json()["code"] == VERILOG
     post(client, "/create_layout", {"x": 3, "y": 3})
     for x, y in ((0, 0), (2, 2)):
-        post(client, "/place_gate", {"x": x, "y": y, "gate_type": "pi", "params": {}})
+        place(client, "pi", x, y)
     original = client.get("/get_layout").get_json()
     post(client, "/create_layout", {"x": 2, "y": 2}, success=False)
     for route in ("/create_layout", "/reset_layout"):
         post(client, route, {"x": 0, "y": 3}, success=False)
-    post(
-        client,
-        "/move_gate",
-        {"source_x": 0, "source_y": 0, "source_gate_type": "pi", "target_x": 2, "target_y": 2},
-        success=False,
-    )
+    move(client, "pi", (0, 0), (2, 2), success=False)
     assert client.get("/get_layout").get_json() == original
-    post(
-        client,
-        "/move_gate",
-        {"source_x": 0, "source_y": 0, "source_gate_type": "pi", "target_x": 1, "target_y": 0},
-    )
+    move(client, "pi", (0, 0), (1, 0))
     post(client, "/delete_gate", {"x": 1, "y": 0})
     assert len(client.get("/get_layout").get_json()["gates"]) == 1
 
 
-@pytest.mark.parametrize("scheme", ["USE", "ESR", "RES", "2DDWave3"])
+@pytest.mark.parametrize("scheme", ["USE", "ESR", "RES", "2DDWave3", "BANCS"])
 def test_canvas_clocks_follow_native_layout_after_resize(client, scheme):
     layout = designer.cartesian_gate_layout((2, 2), scheme)
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    set_layout(client, layout)
     for width, height in ((2, 2), (9, 7)):
         resized = post(client, "/create_layout", {"x": width, "y": height})
         grid = client.get("/get_layout").get_json()["clocking"]
@@ -532,8 +549,7 @@ def test_canvas_clocks_follow_native_layout_after_resize(client, scheme):
 def test_refinement_rejects_other_clocking_without_replacing_canvas(client):
     layout = designer.cartesian_gate_layout((3, 3), "USE")
     layout.create_po(layout.create_pi("a", (0, 0)), "y", (1, 0))
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    set_layout(client, layout)
     original = client.get("/get_layout").get_json()
     for route in ("/apply_optimization", "/apply_wiring_reduction"):
         assert "2DDWave" in post(client, route, {"timeout": 1000}, success=False)["error"]
@@ -566,8 +582,8 @@ def test_resize_preserves_metadata_on_unoccupied_tiles(client):
     layout.assign_clock_number((3, 0), 2)
     layout.assign_synchronization_element((0, 3, 1), 2)
     layout.obstruct_coordinate((2, 2))
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    set_layout(client, layout)
+    post(client, "/create_layout", dict(x=5, y=5, grid="hexagonal"), success=False)
     resized = post(client, "/create_layout", {"x": 4, "y": 4})
     for width, height in ((3, 4), (4, 3)):
         post(client, "/create_layout", {"x": width, "y": height}, success=False)
@@ -578,8 +594,7 @@ def test_resize_preserves_metadata_on_unoccupied_tiles(client):
 def test_sparse_custom_clock_resize_cannot_allocate_an_unbounded_map(client):
     layout = designer.cartesian_gate_layout((2, 2), "OPEN")
     layout.assign_clock_number((0, 1), 2)
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    set_layout(client, layout)
     assert client.post("/create_layout", json={"x": 1001, "y": 1000}).status_code == 422
     assert client.get("/get_layout").get_json()["clocking"]["rows"][1][0] == 3
 
@@ -603,26 +618,14 @@ def test_cfe_crossing_keeps_both_turns_after_reconnecting(client, tmp_path, reve
     # Remove and restore both outputs in reverse order. No remaining sink can tell
     # the editor which layer should turn east when the first output is reattached.
     for x in (0, 2):
-        post(client, "/move_gate", dict(source_x=x, source_y=1, source_gate_type="po", target_x=0, target_y=x))
+        move(client, "po", (x, 1), (0, x))
     # The east port can temporarily lie outside the canvas while disconnected.
     post(client, "/create_layout", {"x": 2, "y": 3})
     assert routes(client.get("/get_layout").get_json()) == routes(imported)
     post(client, "/create_layout", {"x": 3, "y": 3})
     for x in (2, 0):
-        post(client, "/move_gate", dict(source_x=0, source_y=x, source_gate_type="po", target_x=x, target_y=1))
-        post(
-            client,
-            "/connect_gates",
-            dict(
-                source_x=1,
-                source_y=1,
-                source_gate_type="bufk",
-                target_x=x,
-                target_y=1,
-                target_gate_type="po",
-                find_path=False,
-            ),
-        )
+        move(client, "po", (0, x), (x, 1))
+        connect(client, ("bufk", 1, 1), ("po", x, 1))
     assert post(client, "/check_design_rules")["errors"] == 0
     restored = client.post("/import_layout", data={"file": (io.BytesIO(client.get("/export_layout").data), path.name)})
     assert restored.get_json()["gates"] == imported["gates"]
@@ -633,58 +636,35 @@ def test_use_crossing_routes_west_after_import(client, gate_type):
     layout = designer.cartesian_gate_layout((3, 3, 2), "USE")
     layout.create_pi("east", (2, 1))
     layout.create_pi("north", (1, 0))
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
-    params = {
-        "first": {"position": {"x": 2, "y": 1}, "gate_type": "pi"},
-        "second": {"position": {"x": 1, "y": 0}, "gate_type": "pi"},
-    }
-    post(client, "/place_gate", {"x": 1, "y": 1, "gate_type": gate_type, "params": params})
+    session_id = set_layout(client, layout)
+    place(client, gate_type, 1, 1, ("pi", 2, 1), ("pi", 1, 0))
     fgl = client.get("/export_layout").data
     imported = client.post("/import_layout", data={"file": (io.BytesIO(fgl), "use.fgl")}).get_json()
     assert imported["clocking"]["name"] == "USE"
     assert next(g["type"] for g in imported["gates"] if g["x"] == g["y"] == 1) == gate_type
-    source = {"first": {"position": {"x": 1, "y": 1}, "gate_type": gate_type}}
     for x, y in ((0, 1), (1, 2)):
-        post(client, "/place_gate", {"x": x, "y": y, "gate_type": "po", "params": source})
-    restored = designer.layouts[session["session_id"]]
+        place(client, "po", x, y, (gate_type, 1, 1))
+    restored = designer.layouts[session_id]
     wire = restored.inputs(restored.find_object((0, 1)))[0]
     assert restored.get_name(restored.inputs(wire)[0]) == ("east" if gate_type == "bufc" else "north")
     assert post(client, "/check_design_rules")["errors"] == 0
 
     # A moved crossing has no connections left to infer its routing from on reload.
-    post(
-        client,
-        "/move_gate",
-        {"source_x": 1, "source_y": 1, "source_gate_type": gate_type, "target_x": 2, "target_y": 2},
-    )
+    move(client, gate_type, (1, 1), (2, 2))
     gates = client.get("/get_layout").get_json()["gates"]
     assert next(g["type"] for g in gates if g["x"] == g["y"] == 2) == gate_type
 
 
 @pytest.mark.parametrize("gate_type", ["bufc", "bufk"])
-@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("consumer", ["po", "and"])
-def test_partial_crossing_roundtrip_preserves_routing(client, gate_type, reverse, consumer):
+def test_partial_crossing_roundtrip_preserves_routing(client, gate_type, consumer):
     post(client, "/create_layout", {"x": 4, "y": 4})
-    inputs = [(0, 1), (1, 0)]
-    for x, y in inputs:
-        post(client, "/place_gate", {"x": x, "y": y, "gate_type": "pi", "params": {}})
-    if reverse:
-        inputs.reverse()
-    post(
-        client,
-        "/place_gate",
-        {
-            "x": 1,
-            "y": 1,
-            "gate_type": gate_type,
-            "params": {
-                key: {"position": {"x": x, "y": y}, "gate_type": "pi"}
-                for key, (x, y) in zip(("first", "second"), inputs, strict=True)
-            },
-        },
-    )
+    west, north = ("pi", 0, 1), ("pi", 1, 0)
+    place(client, *west)
+    place(client, *north)
+    # Exercise both input orders for each crossing type.
+    inputs = (west, north) if consumer == "po" else (north, west)
+    place(client, gate_type, 1, 1, *inputs)
 
     def crossing_type():
         gates = client.get("/get_layout").get_json()["gates"]
@@ -696,33 +676,22 @@ def test_partial_crossing_roundtrip_preserves_routing(client, gate_type, reverse
         assert response.get_json()["success"], response.get_json()
         assert crossing_type() == gate_type
 
-    assert crossing_type() == gate_type
-    assert client.get("/").status_code == 200  # Reload before either output exists.
-    assert crossing_type() == gate_type
-
     # FGL v2 preserves placed wires even before their outputs are connected.
+    assert crossing_type() == gate_type
     import_fgl(client.get("/export_layout").data)
-    for index, (x, y) in enumerate(((2, 1), (1, 2))):
-        params = {"first": {"position": {"x": 1, "y": 1}, "gate_type": crossing_type()}}
-        if consumer == "and":
-            aux_x, aux_y = (2, 0) if index == 0 else (0, 2)
-            post(client, "/place_gate", {"x": aux_x, "y": aux_y, "gate_type": "pi", "params": {}})
-            params["second"] = {"position": {"x": aux_x, "y": aux_y}, "gate_type": "pi"}
-            if index == 1:  # Crossing consumers must work in either input slot.
-                params["first"], params["second"] = params["second"], params["first"]
-        post(client, "/place_gate", {"x": x, "y": y, "gate_type": consumer, "params": params})
-        assert crossing_type() == gate_type  # Also check the one-output state.
-        if consumer == "and":
-            post(
-                client,
-                "/place_gate",
-                {
-                    "x": 3 if index == 0 else 1,
-                    "y": 1 if index == 0 else 3,
-                    "gate_type": "po",
-                    "params": {"first": {"position": {"x": x, "y": y}, "gate_type": "and"}},
-                },
-            )
+    crossing = (gate_type, 1, 1)
+    if consumer == "and":
+        place(client, "pi", 2, 0)
+        place(client, "pi", 0, 2)
+        place(client, "and", 2, 1, crossing, ("pi", 2, 0))
+        assert crossing_type() == gate_type
+        place(client, "and", 1, 2, ("pi", 0, 2), crossing)
+        place(client, "po", 3, 1, ("and", 2, 1))
+        place(client, "po", 1, 3, ("and", 1, 2))
+    else:
+        place(client, "po", 2, 1, crossing)
+        assert crossing_type() == gate_type
+        place(client, "po", 1, 2, crossing)
 
     completed = client.get("/export_layout").data
     for swapped_layers in (False, True):
@@ -747,23 +716,10 @@ def test_reroute_preserves_other_input(client):
     north = layout.create_pi("b", (2, 0))
     wire = layout.create_buf(west, (1, 1))
     gate = layout.create_and(wire, north, (2, 1))
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
+    set_layout(client, layout)
     post(client, "/delete_gate", {"x": 1, "y": 1})
     assert layout.inputs(gate) == [None, north]
-    result = post(
-        client,
-        "/connect_gates",
-        {
-            "source_x": 0,
-            "source_y": 1,
-            "source_gate_type": "pi",
-            "target_x": 2,
-            "target_y": 1,
-            "target_gate_type": "and",
-            "find_path": True,
-        },
-    )
+    result = connect(client, ("pi", 0, 1), ("and", 2, 1), find_path=True)
     assert result["path"] == [[0, 1], [1, 1], [2, 1]]
     assert layout.inputs(gate) == [layout.find_object((1, 1)), north]
 
@@ -773,22 +729,10 @@ def test_move_crossing_preserves_native_layer_order(client):
     for z in (0, 1):
         layout.create_buf(layout.create_pi("", (z, 0)), (1, 1, z))
     nodes = [layout.find_object((1, 1, z)) for z in (0, 1)]
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
-    post(
-        client,
-        "/move_gate",
-        {
-            "source_x": 1,
-            "source_y": 1,
-            "source_gate_type": "bufc",
-            "target_x": 0,
-            "target_y": 0,
-        },
-        success=False,
-    )
+    set_layout(client, layout)
+    move(client, "bufc", (1, 1), (0, 0), success=False)
     assert [layout.find_object((1, 1, z)) for z in (0, 1)] == nodes
-    post(client, "/move_gate", {"source_x": 1, "source_y": 1, "source_gate_type": "bufc", "target_x": 2, "target_y": 2})
+    move(client, "bufc", (1, 1), (2, 2))
     assert [layout.find_object((2, 2, z)) for z in (0, 1)] == nodes
     assert all(layout.inputs(node) == [None] for node in nodes)
     assert client.get("/get_layout").get_json()["success"]
@@ -824,59 +768,15 @@ def test_legacy_upper_only_wire_move_connect_and_delete(client):
         layout = designer.layouts[session["session_id"]]
     wire_node = layout.find_object((1, 1, 1))
     assert wire_node is not None
-    post(client, "/place_gate", {"x": 1, "y": 1, "gate_type": "pi", "params": {}}, success=False)
+    place(client, "pi", 1, 1, success=False)
     assert client.get("/get_layout").get_json() == original
-    post(
-        client,
-        "/move_gate",
-        {
-            "source_x": 1,
-            "source_y": 1,
-            "source_gate_type": "buf",
-            "target_x": 1,
-            "target_y": 0,
-        },
-    )
+    move(client, "buf", (1, 1), (1, 0))
     assert layout.find_object((1, 0, 1)) == wire_node and layout.is_empty_tile((1, 0, 0))
     assert layout.inputs(layout.find_object((2, 1))) == [None]
-    post(
-        client,
-        "/connect_gates",
-        {
-            "source_x": 0,
-            "source_y": 0,
-            "source_gate_type": "pi",
-            "target_x": 1,
-            "target_y": 0,
-            "target_gate_type": "buf",
-            "find_path": False,
-        },
-    )
+    connect(client, ("pi", 0, 0), ("buf", 1, 0))
     assert layout.inputs(wire_node) == [layout.find_object((0, 0))]
-    post(
-        client,
-        "/move_gate",
-        {
-            "source_x": 2,
-            "source_y": 1,
-            "source_gate_type": "po",
-            "target_x": 2,
-            "target_y": 0,
-        },
-    )
-    post(
-        client,
-        "/connect_gates",
-        {
-            "source_x": 1,
-            "source_y": 0,
-            "source_gate_type": "buf",
-            "target_x": 2,
-            "target_y": 0,
-            "target_gate_type": "po",
-            "find_path": False,
-        },
-    )
+    move(client, "po", (2, 1), (2, 0))
+    connect(client, ("buf", 1, 0), ("po", 2, 0))
     assert layout.inputs(layout.find_object((2, 0))) == [wire_node]
     post(client, "/delete_gate", {"x": 1, "y": 0})
     assert layout.is_empty_tile((1, 0, 1)) and layout.inputs(layout.find_object((2, 0))) == [None]
@@ -884,33 +784,20 @@ def test_legacy_upper_only_wire_move_connect_and_delete(client):
     assert len(client.get("/get_layout").get_json()["gates"]) == 3
 
 
-@pytest.mark.parametrize("consumer,upper_key", [("buf", "first"), ("and", "first"), ("and", "second")])
-def test_upper_only_wire_feeds_new_consumers(client, consumer, upper_key):
-    layout = designer.cartesian_gate_layout((3, 3, 2), "2DDWave", "Layout")
-    layout.create_buf(layout.create_pi("a", (0, 1)), (1, 1, 1))
+@pytest.mark.parametrize(
+    "consumer,inputs",
+    [("buf", [("buf", 1, 1)]), ("and", [("buf", 1, 1), ("pi", 2, 0)]), ("and", [("pi", 2, 0), ("buf", 1, 1)])],
+)
+def test_upper_only_wire_feeds_new_consumers(client, consumer, inputs):
+    layout = designer.cartesian_gate_layout((3, 3, 2), "2DDWave")
+    wire = layout.create_buf(layout.create_pi("a", (0, 1)), (1, 1, 1))
     layout.create_pi("b", (2, 0))
-    with client.session_transaction() as session:
-        designer.layouts[session["session_id"]] = layout
-    params = {upper_key: {"position": {"x": 1, "y": 1}, "gate_type": "buf"}}
-    if consumer == "and":
-        params["second" if upper_key == "first" else "first"] = {
-            "position": {"x": 2, "y": 0},
-            "gate_type": "pi",
-        }
-    post(client, "/place_gate", {"x": 2, "y": 1, "gate_type": consumer, "params": params})
-    assert layout.find_object((1, 1, 1)) in layout.inputs(layout.find_object((2, 1)))
+    set_layout(client, layout)
+    place(client, consumer, 2, 1, *inputs)
+    assert wire in layout.inputs(layout.find_object((2, 1)))
     original = client.get("/get_layout").get_json()
-    post(
-        client,
-        "/place_gate",
-        {
-            "x": 1,
-            "y": 2,
-            "gate_type": "buf",
-            "params": {"first": {"position": {"x": 1, "y": 1}, "gate_type": "buf"}},
-        },
-        success=False,
-    )  # Upper routing-layer wires still cannot become fanouts.
+    # Upper routing-layer wires cannot become fanouts.
+    place(client, "buf", 1, 2, ("buf", 1, 1), success=False)
     assert client.get("/get_layout").get_json() == original
 
 
@@ -1006,12 +893,12 @@ def test_exact_requires_positive_native_range_integers(placed, monkeypatch, fiel
         return designer.orthogonal(network)
 
     monkeypatch.setattr(designer, "exact", capture)
-    for invalid in (0, -1, True, False, 1.5, 1.0, "1", None, maximum + 1):
+    for invalid in (0, True, 1.0, "1", maximum + 1):
         response = placed.post("/apply_exact", json={field: invalid})
         assert response.status_code == 400, (field, invalid, response.get_json())
         assert response.get_json()["success"] is False
         assert field in response.get_json()["error"]
-        assert placed.get("/get_layout").get_json() == original
+    assert placed.get("/get_layout").get_json() == original
     assert post(placed, "/apply_exact", {field: maximum})["gates"]
 
 

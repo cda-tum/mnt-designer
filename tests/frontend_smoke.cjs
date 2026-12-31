@@ -217,10 +217,10 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
 
 // Data-mapped rendering must refresh wire direction, cleared tiles, and named gates.
 {
-  const rendering = {};
+  const rendering = { currentClock: { hexagonal: false }, tilePitch: 60, hexRowHeight: Math.sqrt(3) / 2 };
   vm.createContext(rendering);
   vm.runInContext(
-    source.slice(source.indexOf("  function createTileNumberSVG("), source.indexOf("  // In handlePlaceGate function")) +
+    source.slice(source.indexOf("  function tileImage("), source.indexOf("  // In handlePlaceGate function")) +
     source.slice(source.indexOf("  function updateGateLabel("), source.indexOf("  function deleteGate(")),
     rendering,
   );
@@ -255,6 +255,13 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
   assert.match(cfe, /M49 90 Q49 49 79 49/);
   assert.match(cfe, /rotate\(180 /);
   assert.match(cfe, /rotate\(0 /);
+  // An even-row crossing receives one vertical index offset on each diagonal.
+  rendering.currentClock.hexagonal = true;
+  Object.assign(data, { gateType: "BUFC", y: 2, routes: [[[0, -1], [1, 1]], [[1, -1], [0, 1]]] });
+  rendering.updateGateLabel(node);
+  const h = Math.sqrt(3) / 2;
+  assert.equal(data.image, image("bufc", [], [], [[[-0.5, -h], [0.5, h]], [[0.5, -h], [-0.5, h]]]));
+  rendering.currentClock.hexagonal = false;
   data.gateType = "";
   rendering.updateGateLabel(node);
   assert.equal(data.image, image(""), "cleared tiles must lose the wire image");

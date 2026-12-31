@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Callable
 
+from mnt.designer.grids import GateLayout
 from mnt.pyfiction.layouts import cartesian_gate_layout
 from mnt.pyfiction.networks import technology_network
 from mnt.pyfiction.physical_design import plane
@@ -34,7 +35,7 @@ def _pin_labels(names: list[str]) -> list[str]:
     return labels
 
 
-def input_mapping(network: technology_network, layout: cartesian_gate_layout) -> list[int]:
+def input_mapping(network: technology_network, layout: GateLayout) -> list[int]:
     """Recover PLANE copies only when all original pins and their numbered copies match.
 
     The FGL layout name declares the copy convention. A suffix such as #P2

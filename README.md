@@ -12,163 +12,163 @@
   </picture>
 </p>
 
-MNT Designer is a comprehensive, fully open-source,
-GUI-based tool that advances the design of Field-coupled
-Nanocomputing circuits from high-level logic specifications
-through to fabrication-ready, cell-level layouts. By unifying
-previously separate stages such as physical design, “on-the-fly”
-gate design, and verification in a graphical user interface,
-the tool streamlines an otherwise fragmented workflow.
-Specifically, it enables researchers and designers to import
-and edit high-level logic descriptions, generate and refine
-gate-level layouts, verify design-rule compliance, and export
-completed designs for simulation and fabrication.
-The modularity and scalability of the proposed approach
-accommodate both exact and heuristic algorithms, offering
-flexibility in tackling the wide range of problems and constraints
-inherent to FCN technologies. The ability to manually adjust layouts
-alongside automated post-layout optimization algorithms further empowers experts to explore custom
-solutions for performance-critical or domain-specific designs.
-Moreover, the integrated gate-design functionality for SiDBs
-facilitates rapid prototyping and testing of new concepts.
-Overall, by integrating these capabilities into a single, user-friendly
-environment, the presented tool fills a critical gap in
-existing FCN design tools. It thereby accelerates research and
-development in nanoscale computing, ultimately paving the
-way for more efficient, reliable, and scalable FCN circuits.
+MNT Designer is an open-source browser tool for field-coupled nanocomputing (FCN). Start with Verilog or
+draw a circuit by hand, check the layout against your logic, and export a cell-level design for simulation.
 
-Related publication presented at DATE: [paper](https://www.cda.cit.tum.de/files/eda/2025_date_physical_co-design_for_fcn.pdf) and IEEE-NANO: [paper](https://www.cda.cit.tum.de/files/eda/2025_ieee_nano_mnt_designer.pdf).
+## Installation
 
-# Usage of MNT Designer
-
-MNT Designer supports Python 3.11–3.14 and uses [pyfiction](https://pypi.org/project/mnt.pyfiction/) 0.9.x.
-
-## Recommended: install with uv
-
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.13.5 or newer, then run:
+Designer supports Python 3.11–3.14 and uses [pyfiction](https://pypi.org/project/mnt.pyfiction/) 0.9.x.
+For an isolated installation, use [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.13.5 or newer.
 
 ```console
 $ uv tool install --python 3.13 mnt.designer
 $ mnt-designer
 ```
 
-uv manages an isolated environment; no activation is needed. It can download Python if it is missing, and the explicit
-Python version keeps the installation within the supported range. If `mnt-designer` is not on your PATH, run
-`uv tool update-shell` and restart your terminal. Update with `uv tool upgrade mnt.designer`.
+uv downloads Python 3.13 if needed. If `mnt-designer` is missing from your PATH, run `uv tool update-shell`
+and restart your terminal. Update with `uv tool upgrade mnt.designer`.
+For Python imports or development, use the [project environment](#development).
 
-To try Designer without a persistent tool installation:
+To try Designer without a persistent installation, use `uvx`. It caches dependencies after the first run.
 
 ```console
 $ uvx --python 3.13 --from mnt.designer mnt-designer
 ```
 
-The first run downloads dependencies; later runs reuse uv's cache. Export layouts you want to keep before stopping the
-server with Ctrl+C. Tool environments are isolated: for Python imports or development, use the project environment
-described below instead.
+### Install with pip
 
-## Alternative: pip
-
-Create a virtual environment using your Python installation:
+If you prefer pip, create and activate a virtual environment with a supported Python version.
 
 ```console
 $ python3 -m venv .venv
 $ source .venv/bin/activate
 ```
 
-For fish, activate with `source .venv/bin/activate.fish` instead. On Windows PowerShell, use `.venv\Scripts\Activate.ps1`.
-Install and start Designer:
+In fish, activate with `source .venv/bin/activate.fish`. In Windows PowerShell, use `.venv\Scripts\Activate.ps1`.
 
 ```console
 $ python -m pip install --upgrade mnt.designer
 $ mnt-designer
 ```
 
-The interface opens at <http://127.0.0.1:5001>. The original `mnt.designer` command remains supported.
-Use `--help` to see the options, or choose another port and open the browser yourself:
-
-```console
-$ mnt-designer --port 5053 --no-browser
-```
-
 ## Design and verification
 
-- **PLANE** creates a crossing-free layout by duplicating logic and, when needed, input pins. For example, `b#P2`
-  carries the same signal as `b`. Designer checks the result against the Verilog before displaying it. To keep the
-  canvas responsive, PLANE accepts up to 150 network nodes and 150 outputs, limits expansion to 500 nodes and
-  displays at most 10,000 tiles.
-- **Reduce wires** tries shorter routes on a copy of the current 2DDWave layout with a 10-second search budget.
-  Designer keeps the result only if it has fewer wire tiles, passes design rules and preserves the logic.
-- **Design rules** highlights errors in red and warnings in amber. Use the arrows below the canvas to visit
-  affected tiles, or select a highlighted tile with no editing tool active. The report also lists issues that
-  have no tile, such as a missing output.
+`mnt-designer` opens <http://127.0.0.1:5001>. The command `mnt.designer` also works. Run `mnt-designer --help`
+for options or `mnt-designer --port 5053 --no-browser` to choose a port and open the page yourself.
+**Export your layout before stopping the server with Ctrl+C.**
 
-Long operations show elapsed time and native progress. Counts apply to the current stage and may restart for each
-SiDB gate. A moving bar indicates that the algorithm does not know the total yet.
+For a first circuit, select **Try an example** in the Verilog editor, then **Orthogonal**. You can also write
+Verilog, import a `.v` file, or use **Import layout** to open an existing `.fgl` file.
 
-### Solver controls
+### Grids and clocking
 
-**Exact** accepts an area limit in tiles alongside the width and height limits. With fixed size enabled, the solver
-uses the smaller of the area limit and width × height. Set only the area to let Exact choose an aspect ratio.
+To draw by hand, set the width and height, choose **Grid** and **Clocking**, then select **Apply**.
+Select a gate and follow the instructions below the canvas. Press **Esc** to cancel the current tool.
 
-**GOLD** accepts a seed for repeating random choices. Leave it blank for a fresh seed. Time limits and multithreading
-can affect the result. Under **Advanced placement**, reserve empty tiles between primary inputs, allow one fewer
-tile per gap, or require straight inverters. The inputs and their gaps must fit within 10,000 tiles.
+- **Cartesian** supports 2DDWave (three or four phases), USE, RES, ESR, CFE, SRS and BANCS.
+  Manual layouts also support ROW and Columnar.
+- **Hexagonal** uses four-phase ROW clocking with even rows offset to the right. You can draw on this grid
+  or choose **Hexagonal** in **Exact** to synthesize directly on it.
+
+Tile shades show clock phases. Signals advance one phase per tile, wrapping back to phase 1.
+Resizing preserves the clock map. Choose a new **Clocking** scheme and select **Apply** to change the
+phases in place. Designer then checks the existing connections for rule violations. To switch grid types
+on a populated canvas, use **Hexagonalize** or **Reset the layout**. Reset clears all gates and wires.
+
+Drag the background to pan and scroll to zoom. On grids larger than 10,000 tiles, occupied tiles stay
+visible at every scale. Zoom in to reveal and edit empty tiles in the visible area.
+
+### Synthesis
+
+- **Orthogonal** accepts networks of up to 500 nodes.
+- **Exact** accepts up to 30 nodes and requires pyfiction with Z3. Set width, height or area limits in tiles.
+  With fixed size enabled, supply an area or both dimensions. If you supply all three, Exact uses the smaller
+  of the area and width × height. Set only the area to let Exact choose the aspect ratio.
+- **GOLD** accepts up to 150 nodes. Set a seed to repeat random choices or leave it blank for a fresh seed.
+  Time limits and multithreading can affect the result. Under **Advanced placement**, reserve empty tiles
+  between inputs, allow one fewer tile per gap, or require straight inverters. Inputs and gaps must fit within
+  10,000 tiles.
+- **PLANE** avoids crossings by duplicating logic and, when needed, input pins. For example, `b#P2` carries
+  the same signal as `b`. Designer checks the result against the Verilog. PLANE accepts up to 150 nodes and
+  150 outputs, limits expansion to 500 nodes and produces layouts of at most 10,000 tiles.
+
+Long operations show elapsed time and progress for the current stage. A moving bar indicates an unknown total.
+Counts may restart for each SiDB gate.
+
+### Verify and refine
+
+**Design rules** highlights errors in red and warnings in amber. Use the arrows below the canvas to visit
+affected tiles, or select a highlighted tile with no editing tool active. The report also lists issues without
+a tile, such as a missing output. Use **Equivalence** to compare the layout with your Verilog.
+
+Once a regular Cartesian 2DDWave layout passes the design rules, you can refine it.
+
+- **Optimize** can move gates to improve placement.
+- **Reduce wires** tries shorter routes for up to 10 seconds. Designer keeps a result only if it uses fewer
+  wire tiles, passes design rules and preserves the logic.
+- **Hexagonalize** converts the circuit to an editable hexagonal ROW grid. Designer checks the result for
+  design-rule errors and equivalence before replacing the original.
+
+**Hexagonalize**, SiDB previews, SiDB exports and SiDB gate design reject layouts with synchronization
+delays, blocked tiles or blocked connections. These operations cannot preserve those constraints.
 
 ## Inspect and export layouts
 
-Select **Inspect** beside the layout dimensions to see the gate counts, critical path (including wires and
-terminals) and cycles per result. You can inspect the gate counts even while a layout is unfinished.
+Select **Inspect** beside the dimensions to see the gate counts, wires, fanouts and crossings, even on an
+unfinished layout. Complete the output paths and resolve design-rule errors to see cycles per result and
+critical path length, including wires and terminals.
 
-Switch between **QCA ONE**, **molecular QCA (SIM(7))** and **SiDB (Bestagon)** to zoom in and save the drawing
-as SVG. Bestagon requires 2DDWave clocking. Previews support up to 10,000 mapped cells and omit empty SiDB
-lattice sites. Use **Export** for larger layouts or an SVG with the full lattice. QCADesigner (`.qca`) and
-SiQAD (`.sqd`) files are available from either menu.
+Resolve design-rule errors before previewing or exporting cells. Choose a technology in **Inspect** to zoom
+in and save the drawing. **Export** offers the same formats.
 
-## FGL compatibility
+| Technology | Grid | Downloads |
+| --- | --- | --- |
+| QCA (QCA ONE) | Cartesian | SVG, QCADesigner (`.qca`) |
+| Molecular QCA (SIM(7)) | Cartesian | SVG |
+| SiDB (Bestagon) | Cartesian 2DDWave or hexagonal ROW | SVG, SiQAD (`.sqd`) |
 
-The canvas uses the clock phases from the imported layout. The legend shows the active scheme, and arrows
-follow the signal direction even when a wire runs north or west. Resizing keeps the scheme. Reset starts
-a new 2DDWave layout. Custom clock maps that need a separate phase for every tile are limited to one million
-tiles. This limit does not apply to the repeating 2DDWave, USE, ESR, RES and ROW schemes.
-On grids larger than 10,000 tiles, zoom in to reveal empty tiles for editing. Occupied tiles stay visible at every scale.
-**Optimize** and **Reduce wires** are available only for 2DDWave layouts.
+Previews support up to 10,000 mapped cells and omit empty SiDB lattice sites. Use **Export** for larger
+layouts, an SVG with the full SiDB lattice, or a gate-level drawing in DOT format.
 
-Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design
-rules before exporting. If a legacy layout has upper wires above empty tiles, Designer offers to move those wires
-to the ground layer in the exported copy. Open new exports with fiction 0.9.0 or later.
+### Reopen a layout
 
-When PLANE duplicates inputs, Designer marks the FGL layout name with `[PLANE copies]`. Equivalence checking
-ties the numbered copies together only if this marker and the complete set of input names match. Keep both when
-editing an exported file.
+**Import layout** reads Cartesian FGL files, including legacy layouts, and even-row hexagonal layouts with
+regular four-phase ROW clocking. The canvas uses the imported phases and shows the signal direction even on
+wires running north or west. Custom clock maps with an explicit phase per tile are limited to one million
+tiles. The repeating schemes listed above have no such limit.
 
-Designer removes indentation from FGL exports near the 5 MiB upload limit. If the file may still be too large
-to reopen in Designer, you will see a warning before downloading it.
+Complete missing connections and check the design rules before choosing **Export → Gate-level layout**.
+Designer writes FGL v2, readable with fiction 0.9.0 or later. If a legacy layout has upper wires above empty
+tiles, Designer offers to move them to the ground layer in the exported copy. Near the 5 MiB upload limit,
+Designer removes indentation and warns you if the file may still be too large to reopen.
+
+If PLANE duplicated inputs, keep the `[PLANE copies]` prefix in the layout name and all input names intact.
+Equivalence checking ties numbered copies together only when the marker and complete set of names match.
 
 ## SiDB gate design
 
-The standard installation includes SiDB gate design and shared search timeouts.
-Choose **Export → Design SiDB gates…** to synthesize SiDB implementations for the current gate-level layout.
-Gate design requires 2DDWave clocking and a layout without design-rule errors.
-Designer converts the layout to hexagonal form and offers SVG or SiQAD (`.sqd`) downloads. The gate-level layout and
-Verilog remain unchanged. **SiDB layout (Bestagon)** exports the predefined Bestagon library without a gate search.
+Choose **Export → Design SiDB gates…** to search for SiDB implementations and download SVG or SiQAD (`.sqd`).
+Gate design comes with Designer and uses the same layout requirements as Bestagon. It converts Cartesian
+layouts on a copy, leaving your layout and Verilog unchanged. To skip the search, choose **SiDB layout
+(Bestagon)** or **SiQAD (Bestagon)**.
 
-The search defaults to QuickCell with three canvas SiDBs per gate. You can choose one to three SiDBs or use exhaustive or
-random search. Physical parameters are adjustable: relative permittivity εᵣ (default 5.6), Thomas–Fermi screening length
-λTF (5.0 nm), charge-transition energy μ₋ (−0.32 eV), and two or three charge states (default three).
-Designer uses the default Bestagon canvas and predefined complex gates where possible at the default physical settings.
-Changing any physical parameter also searches for crossings and double wires under those conditions, using three canvas
-SiDBs for these complex gates. QuickCell and exhaustive search stop after the first solution; random search evaluates at
-most 10,000 candidates per gate. Some gate types and orientations are unsupported, and a search may find no implementation.
-Designer runs one search at a time in a separate process. Choose a search timeout of 1–55 seconds (default 55).
-Fiction shares this budget across the whole circuit, including all gate searches and nested simulations; it does not
-restart the budget for each gate. Native deadline checks are cooperative. Designer allows five extra seconds for worker
-startup and export, then kills the process if it has not exited. Either timeout returns no partial circuit.
-Closing the settings dialog does not cancel the search. Editing can continue; the download uses the layout snapshot
-cloned before serialization when the search started.
+Choose one to three canvas SiDBs per gate (default three). QuickCell (default) and exhaustive search stop
+at the first solution. Random search tries up to 10,000 candidates per gate. Some gate types and orientations
+are unsupported, and a search can fail.
+
+You can adjust the relative permittivity εᵣ (default 5.6), Thomas–Fermi screening length λTF (5.0 nm),
+charge-transition energy μ₋ (−0.32 eV) and number of charge states (two or three, default three).
+Designer uses the Bestagon canvas and predefined complex gates where possible. Changing any physical parameter
+also triggers a search for crossings and double wires using three canvas SiDBs for these gates.
+
+Designer runs one search at a time on a snapshot. You can keep editing. Closing the dialog leaves the
+search running. **Search timeout** applies to the whole circuit, including all gate searches and simulations.
+Choose 1–55 seconds (default 55). Fiction checks the deadline periodically. Designer stops the worker process
+after five extra seconds for startup and export. Neither timeout returns a partial circuit.
 
 ## Development
 
-Clone the repository and install it in an isolated project environment:
+Clone the repository and install Designer in an isolated project environment.
 
 ```console
 $ git clone https://github.com/cda-tum/mnt-designer.git
@@ -180,37 +180,55 @@ $ uv run --no-project --python .venv mnt-designer
 ```
 
 Alternatively, activate a Python 3.11–3.14 virtual environment and use `python -m pip install -e '.[test]'`.
-Run the repository checks with `pre-commit run --all-files` after installing [pre-commit](https://pre-commit.com/).
+Install [pre-commit](https://pre-commit.com/) and run `pre-commit run --all-files` for repository checks.
 
-CI tests the Designer wheel with uv and the source distribution with pip. It also checks `uv tool install` and `uvx`.
-The Python 3.13 integration job runs the test suite, including SiDB gate design and timeout handling, with the published
-pyfiction wheel.
+### Browser and installation checks
+
+The browser test needs network access to the same integrity-pinned frontend assets as Designer.
+
+```console
+$ uv pip install --python .venv pytest-playwright
+$ uv run --no-project --python .venv python -m playwright install chromium
+$ uv run --no-project --python .venv python -m pytest tests/browser_smoke.py
+```
+
+The test imports and edits Verilog, creates an orthogonal layout, inspects it and downloads FGL and QCA
+files. It uses temporary data only. CI retains browser failure traces for seven days.
+
+Linux CI tests the wheel with uv on Python 3.14, the source distribution with pip on 3.11, and SiDB gate
+design and timeouts with the published pyfiction wheel on 3.13. It also checks `uv tool install` and `uvx`.
+Python 3.13 installation jobs cover Windows x64 and macOS ARM. The [macOS check](.github/workflows/ci-macos.yml)
+is advisory while [hosted runners are unreliable](https://github.com/actions/runner-images/issues/15291).
+`pip-audit` checks freshly resolved runtime dependencies, including transitive ones, on pull requests, pushes
+to `main` and weekly.
 
 ## Hosting notes
 
-The built-in server is intended for local use and binds to loopback by default. For deployment, use a production WSGI
-server with `mnt.designer.app:app` and **one worker process**. Configure at least two threads so progress requests can
-run alongside the design operation. Layouts and logic networks live in process memory and are lost when the server
-restarts. Export work you want to keep.
+The built-in server binds to loopback by default and is intended for local use. For deployment, use a production
+WSGI server with `mnt.designer.app:app`, **one worker process** and **at least two threads** so progress requests
+can run alongside design operations. Layouts and logic networks live in process memory and are lost on restart.
 
-Only loopback hostnames are accepted by default. An explicit non-wildcard `--host` is also accepted. For a reverse proxy
-or wildcard bind, set `MNT_DESIGNER_TRUSTED_HOSTS` to the comma-separated public hostnames (for example,
-`designer.example.org`), and preserve the original Host header. This blocks requests using unrelated hostnames.
-The frontend sends a session-bound token on every POST; scripts must first GET `/`, retain its session cookie, and send
-the page's `csrf-token` value in `X-CSRF-Token`. These protections are not authentication: restrict access to hosted
-instances at the reverse proxy. Design pages and downloads are not cached, and embedding Designer in an iframe is blocked.
+Only loopback hostnames are trusted by default. Designer also accepts an explicit non-wildcard `--host`.
+For a reverse proxy or wildcard bind, set `MNT_DESIGNER_TRUSTED_HOSTS` to the comma-separated public hostnames
+(for example, `designer.example.org`) and preserve the original Host header. Designer rejects unrelated hostnames.
+Restrict access at the reverse proxy. Host and CSRF checks do not authenticate users.
 
-Request-body reads are limited to 5 MiB, including multipart upload overhead, before native layout or Verilog parsing.
-Rejected imports and editor saves leave the current layout and code unchanged. Configure a matching request-size limit
-in your reverse proxy when hosting Designer, including for streamed requests without a content length.
+Scripts must first GET `/`, retain the session cookie and send the page's `csrf-token` value in `X-CSRF-Token`
+on every POST. Designer disables caching for design pages and downloads and blocks iframe embedding.
 
-Designer generates a random session secret at startup. Set `MNT_DESIGNER_SECRET_KEY` to a securely generated secret if you
-need a stable signing key; this does not make the in-memory layouts persistent. See Flask's
-[deployment guidance](https://flask.palletsprojects.com/en/stable/deploying/) before exposing the application publicly.
+Designer limits request bodies to 5 MiB, including multipart overhead, before native layout or Verilog parsing.
+Rejected imports and editor saves leave the current layout and code unchanged. Set a matching limit at the
+reverse proxy, including for streamed requests without a content length.
 
-# References
+Designer generates a random session secret at startup. Set `MNT_DESIGNER_SECRET_KEY` to a securely generated
+secret if you need a stable signing key. Layouts still disappear on restart. See Flask's
+[deployment guidance](https://flask.palletsprojects.com/en/stable/deploying/) before exposing Designer publicly.
 
-In case you are using MNT Designer in your work, we would be thankful if you referred to it by citing the following publications:
+## References
+
+If you use MNT Designer in your research, please cite the
+[DATE paper](https://www.cda.cit.tum.de/files/eda/2025_date_physical_co-design_for_fcn.pdf) and the
+[IEEE-NANO paper](https://www.cda.cit.tum.de/files/eda/2025_ieee_nano_mnt_designer.pdf).
 
 ```bibtex
 @INPROCEEDINGS{hofmann2025codesign,
@@ -232,22 +250,3 @@ In case you are using MNT Designer in your work, we would be thankful if you ref
 
 [ruff-badge]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json
 [ruff-link]: https://github.com/astral-sh/ruff
-
-## Installation, browser, and dependency checks
-
-CI tests the installed wheel on Windows x64 and macOS ARM with Python 3.13. The [macOS check](.github/workflows/ci-macos.yml)
-is advisory while [hosted runners are unreliable](https://github.com/actions/runner-images/issues/15291). Linux jobs
-cover the minimum and maximum supported Python versions. Chromium checks the real interface, and a separate
-job audits freshly resolved runtime dependencies (including transitive dependencies) with `pip-audit` on PRs,
-main, and weekly. Browser failure traces are retained for seven days; these tests use temporary data only.
-
-To run the browser check locally after creating the development environment:
-
-```console
-uv pip install --python .venv pytest-playwright
-uv run --no-project --python .venv python -m playwright install chromium
-uv run --no-project --python .venv python -m pytest tests/browser_smoke.py
-```
-
-The browser test imports Verilog, edits it, creates an orthogonal layout, and downloads the FGL file.
-It needs network access to the same integrity-pinned frontend assets as the application.
