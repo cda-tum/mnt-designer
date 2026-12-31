@@ -32,8 +32,13 @@ class InvalidLayoutError(ValueError):
     """The layout cannot safely be converted to an SiDB circuit."""
 
 
+def is_2ddwave(layout: cartesian_gate_layout) -> bool:
+    """A custom map can keep the scheme name even when its signal directions change."""
+    return layout.is_regularly_clocked() and layout.is_clocking_scheme("2DDWAVE")
+
+
 def _validate_layout(layout: cartesian_gate_layout) -> None:
-    if not layout.is_clocking_scheme("2DDWAVE"):
+    if not is_2ddwave(layout):
         raise InvalidLayoutError("SiDB gate design requires a 2DDWave-clocked layout.")
     _, errors = gate_level_drvs(layout, print_report=False)
     if errors:

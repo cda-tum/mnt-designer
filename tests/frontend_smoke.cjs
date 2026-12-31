@@ -236,11 +236,25 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
     },
   };
   rendering.cy = { getElementById: (id) => ({ position: () => id === "left" ? { x: 0, y: 60 } : { x: 60, y: 120 } }) };
-  const image = (type, orientation) => `data:image/svg+xml;utf8,${encodeURIComponent(rendering.createTileNumberSVG(1, type, orientation))}`;
+  const image = (type, ...routes) => `data:image/svg+xml;utf8,${encodeURIComponent(rendering.createTileNumberSVG(1, type, ...routes))}`;
   rendering.updateGateLabel(node);
-  assert.equal(data.image, image("buf", "LeftToBottom"));
+  assert.equal(data.image, image("buf", [[-1, 0]], [[0, 1]]));
+  assert.match(decodeURIComponent(data.image), /rotate\(90 /);
+  rendering.cy.getElementById = (id) => ({ position: () => id === "left" ? { x: 120, y: 60 } : { x: 60, y: 0 } });
+  rendering.updateGateLabel(node);
+  assert.match(decodeURIComponent(data.image), /M90 49 L49 49/);
+  assert.match(decodeURIComponent(data.image), /rotate\(-90 /);
   assert.equal(data.backgroundColor, "palegoldenrod");
   assert.equal(data.label, "");
+  // CFE can have two horizontal outputs. Each native wire must turn toward its own sink.
+  data.gateType = "BUFK";
+  data.routes = [[[0, -1], [-1, 0]], [[0, 1], [1, 0]]];
+  rendering.updateGateLabel(node);
+  const cfe = decodeURIComponent(data.image);
+  assert.match(cfe, /M49 8 Q49 49 19 49/);
+  assert.match(cfe, /M49 90 Q49 49 79 49/);
+  assert.match(cfe, /rotate\(180 /);
+  assert.match(cfe, /rotate\(0 /);
   data.gateType = "";
   rendering.updateGateLabel(node);
   assert.equal(data.image, image(""), "cleared tiles must lose the wire image");

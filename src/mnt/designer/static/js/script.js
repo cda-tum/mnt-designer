@@ -26,6 +26,12 @@ $(document).ready(() => {
   let currentRule = 0;
   let valid_verilog = false;
   let layoutDimensions = { x: 0, y: 0 };
+  let currentClock;
+  const tilePitch = 60;
+  let sparseGrid = false;
+  let drawingBackground = false;
+  let zoomHint = "";
+  let emptyImages;
   const tileColors = {
     1: "#ffffff", // White
     2: "#bfbfbf", // Light Gray
@@ -231,8 +237,18 @@ endmodule
     cy.nodes().ungrabify();
     cy.on("tapstart", () => document.getElementById("cy").focus({ preventScroll: true }));
 
+    let viewportFrame;
+    cy.on("viewport resize", () => {
+      if (!sparseGrid || viewportFrame) return;
+      viewportFrame = requestAnimationFrame(() => {
+        viewportFrame = null;
+        if (sparseGrid) refreshEmptyTiles();
+      });
+    });
+
     let statusFrame;
     cy.on("add remove data", () => {
+      if (drawingBackground) return;
       layoutRevision += 1;
       if (ruleResults) clearRules();
       if (statusFrame) return;
@@ -307,7 +323,7 @@ endmodule
     $("#layout-size").text(layoutDimensions.x ? `${layoutDimensions.x} × ${layoutDimensions.y}` : "—");
     const occupied = cy.nodes("[?hasGate]").length;
     $("#inspect-button").prop("disabled", !occupied);
-    $("#layout-gates").text(`${occupied} occupied tiles`);
+    $("#layout-gates").text(`${occupied} occupied tiles${zoomHint}`);
     $("#canvas-empty").prop("hidden", cy.nodes().length > 0);
   }
 
@@ -317,15 +333,15 @@ endmodule
   // Load the editor from the backend
   loadEditor();
 
-  function updateLayout({ layoutDimensions, gates, revision }) {
+  function updateLayout({ layoutDimensions, gates, revision, clocking }) {
     cancelPlacement(false);
     // Apply styles once, after all gates and connections are in place.
     cy.batch(() => {
       cy.elements().remove();
-      createGridNodes(layoutDimensions.x, layoutDimensions.y);
+      createGridNodes(layoutDimensions.x, layoutDimensions.y, clocking, gates);
 
       gates.forEach((gate) => {
-        placeGateLocally(gate.x, gate.y, gate.type, gate.name);
+        placeGateLocally(gate);
         gate.connections.forEach((conn) => {
           cy.add({
             group: "edges",
@@ -870,7 +886,8 @@ endmodule
               data: JSON.stringify({ x: xDimension, y: yDimension }),
               success: function (data) {
                 if (data.success) {
-                  cy.batch(() => createGridNodes(xDimension, yDimension));
+                  cancelPlacement(false);
+                  cy.batch(() => createGridNodes(xDimension, yDimension, data.clocking));
                   canvasRevision = data.revision;
                   cy.fit(cy.elements(), 32);
                   updateMessageArea(
@@ -954,7 +971,7 @@ endmodule
       data: JSON.stringify({ x: layoutDimensions.x, y: layoutDimensions.y }),
       success: function (data) {
         if (data.success) {
-          updateLayout({ layoutDimensions, gates: [], revision: data.revision });
+          updateLayout({ layoutDimensions, gates: [], revision: data.revision, clocking: data.clocking });
 
           updateMessageArea("Layout has been reset successfully.", "success");
         } else {
@@ -991,49 +1008,99 @@ endmodule
     updateMessageArea("Editor cleared. Saving the empty editor…", "info");
   });
 
-  function createGridNodes(newX, newY) {
-    // Remove cropped tiles together to avoid rebuilding the element pool per tile.
-    cy.remove(cy.nodes().filter((node) => node.data("x") >= newX || node.data("y") >= newY));
+  function createGridNodes(newX, newY, clocking, gates) {
+    currentClock = clocking;
+    const { name, count } = clocking;
+    const canRefine = name === "2DDWAVE";
+    $("#optimization-button, #wiring-button").prop("disabled", !canRefine);
+    $("#refine-label").text(canRefine ? "Refine" : "Refine · Requires 2DDWave");
+    const legend = document.querySelector(".clock-legend");
+    legend.querySelector(".legend-label").textContent = name === "2DDWAVE" ? "2DDWave" : name;
+    document.querySelectorAll(".clock-legend").forEach((key) => {
+      key.querySelectorAll(".clock-phase").forEach((el, i) => el.classList.toggle("d-none", i >= count));
+    });
 
-    // Add new nodes if necessary
-    for (let i = 0; i < newX; i++) {
-      for (let j = 0; j < newY; j++) {
-        // Check if the node already exists
-        const nodeId = `node-${i}-${j}`;
-        if (cy.getElementById(nodeId).length === 0) {
-          // Node doesn't exist, add it
-          const tileNumber = ((i + j) % 4) + 1; // Calculate tile number
-          const tileColor = tileColors[tileNumber];
-
-          cy.add({
-            data: {
-              id: nodeId,
-              label: "", // Gate label, initially empty
-              gateType: "",
-              x: i,
-              y: j,
-              tileNumber: tileNumber,
-              color: tileColor,
-              backgroundColor: tileColor,
-              image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber))}`,
-              hasGate: false,
-            },
-            position: { x: i * 60, y: j * 60 },
-            locked: true,
-          });
-        }
-      }
+    // Resize keeps the occupied tiles and edges on the canvas.
+    if (!gates) {
+      cy.remove(cy.nodes("[!hasGate]"));
+      cy.nodes(".corner").removeClass("corner");
     }
-
-    // Update the layout dimensions
-    layoutDimensions.x = newX;
-    layoutDimensions.y = newY;
+    layoutDimensions = { x: newX, y: newY };
+    emptyImages = Array.from({ length: count }, (_, i) => `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(i + 1))}`);
+    zoomHint = "";
+    sparseGrid = newX * newY > 10_000;
+    if (sparseGrid) {
+      // Occupied tiles always exist, even offscreen. Corners give Fit the full extent.
+      if (gates) cy.add(gates.map(({ x, y }) => gridNode(x, y)));
+      for (const [x, y] of [[0, 0], [newX - 1, newY - 1]]) {
+        ensureTile(x, y).addClass("corner");
+      }
+    } else {
+      fillGrid(0, 0, newX, newY);
+    }
     updateLayoutStatus();
   }
 
-  function createTileNumberSVG(number, gateType, orientation) {
-    // Determine the text color based on the tile number
-    const textColor = number === 1 || number === 2 ? "#000000" : "#ffffff"; // Black for 1 and 2, white for 3 and 4
+  function gridNode(x, y) {
+    const { rows } = currentClock;
+    const row = rows[y % rows.length];
+    const tileNumber = row[x % row.length];
+    const color = tileColors[tileNumber];
+    return {
+      data: {
+        id: `node-${x}-${y}`, x, y, tileNumber, color, backgroundColor: color,
+        image: emptyImages[tileNumber - 1], label: "", gateType: "", hasGate: false,
+      },
+      position: { x: tilePitch * x, y: tilePitch * y },
+      locked: true,
+    };
+  }
+
+  function ensureTile(x, y) {
+    const existing = cy.getElementById(`node-${x}-${y}`);
+    return existing.length ? existing : cy.add(gridNode(x, y));
+  }
+
+  function fillGrid(left, top, right, bottom) {
+    const tiles = [];
+    for (let y = top; y < bottom; y++) {
+      for (let x = left; x < right; x++) {
+        if (!cy.hasElementWithId(`node-${x}-${y}`)) tiles.push(gridNode(x, y));
+      }
+    }
+    if (tiles.length) cy.add(tiles);
+  }
+
+  function refreshEmptyTiles() {
+    // At overview scale even a sparse FGL may cover millions of empty tiles.
+    const { x1, y1, x2, y2 } = cy.extent();
+    const left = Math.max(0, Math.floor(x1 / tilePitch) - 1);
+    const top = Math.max(0, Math.floor(y1 / tilePitch) - 1);
+    const right = Math.min(layoutDimensions.x, Math.ceil(x2 / tilePitch) + 1);
+    const bottom = Math.min(layoutDimensions.y, Math.ceil(y2 / tilePitch) + 1);
+    const detailed = (right - left) * (bottom - top) <= 2000;
+    drawingBackground = true;
+    try {
+      cy.batch(() => {
+        cy.remove(cy.nodes("[!hasGate]").filter((tile) => {
+          if (tile.hasClass("corner") || tile.id() === selectedNode?.id()) return false;
+          const { x, y } = tile.data();
+          return !detailed || x < left || x >= right || y < top || y >= bottom;
+        }));
+        if (detailed) fillGrid(left, top, right, bottom);
+      });
+    } finally {
+      drawingBackground = false;
+    }
+    const hint = detailed ? "" : " · Zoom in to edit empty tiles";
+    if (hint !== zoomHint) {
+      zoomHint = hint;
+      updateLayoutStatus();
+    }
+  }
+
+  function createTileNumberSVG(number, gateType, inputs = [], outputs = [], routes = []) {
+    const textColor = gateType || number <= 2 ? "#000000" : "#ffffff";
 
     // Base SVG template
     const baseSVG = (content) => `
@@ -1047,143 +1114,33 @@ endmodule
       </svg>
     `;
 
-    // Functions to draw lines and arrowheads with precise coordinates
-    const drawLine = (x1, y1, x2, y2) => {
-      return `<path d="M ${x1} ${y1} L ${x2} ${y2}" fill="none" stroke="black" stroke-width="3"/>`;
-    };
-
-    const drawArrowhead = (points) => {
-      return `<path d="${points}" fill="black" stroke="black" stroke-width="3"/>`;
-    };
-
-    const drawCircle = (cx, cy, r) => {
-      return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="black"/>`;
-    };
-
-    // Mapping of gateTypes and orientations to SVG content
-    const gateSVGContent = {
-      bufc: `
-      <g>
-        ${drawLine(8, 48, 77.9, 48)} <!-- Horizontal Line -->
-        ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-
-        ${drawLine(48, 8, 48, 77.9)} <!-- Vertical Line -->
-        ${drawArrowhead("M 48 84.65 L 43.5 75.65 L 48 77.9 L 52.5 75.65 Z")} <!-- Down Arrowhead -->
-      </g>
-    `,
-      bufk: `
-      <g>
-        ${drawLine(8, 48, 38, 48)} <!-- Line from Left to Middle -->
-        ${drawLine(38, 48, 45.55, 78.2)} <!-- Line to Bottom Right -->
-        ${drawArrowhead("M 47.19 84.75 L 40.64 77.11 L 45.55 78.2 L 49.37 74.92 Z")} <!-- Arrowhead at Bottom Right -->
-
-        ${drawLine(48, 8, 58, 48)} <!-- Line from Top to Middle Right -->
-        ${drawLine(58, 48, 77.9, 48)} <!-- Line from Middle Right to Right -->
-        ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-      </g>
-    `,
-      buf: {
-        TopToBottom: `
-        <g>
-          ${drawLine(48, 8, 48, 77.9)} <!-- Vertical Line -->
-          ${drawArrowhead("M 48 84.65 L 52.5 75.65 L 48 77.9 L 43.5 75.65 Z")} <!-- Down Arrowhead -->
-        </g>
-      `,
-        LeftToRight: `
-        <g>
-          ${drawLine(8, 48, 77.9, 48)} <!-- Horizontal Line -->
-          ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-        </g>
-      `,
-        LeftToBottom: `
-        <g>
-          ${drawLine(8, 48, 48, 48)} <!-- Line from Left to Middle -->
-          ${drawLine(48, 48, 48, 77.9)} <!-- Line from Middle to Bottom -->
-          ${drawArrowhead("M 48 84.65 L 52.5 75.65 L 48 77.9 L 43.5 75.65 Z")} <!-- Down Arrowhead -->
-        </g>
-      `,
-        TopToRight: `
-        <g>
-          ${drawLine(48, 8, 48, 48)} <!-- Line from Top to Middle -->
-          ${drawLine(48, 48, 77.9, 48)} <!-- Line from Middle to Right -->
-          ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-        </g>
-      `,
-        LeftToMiddle: `
-        <g>
-          ${drawLine(8, 48, 48, 48)} <!-- Horizontal Line -->
-          ${drawArrowhead("M 54.65 48 L 45.65 52.5 L 48 48 L 45.65 43.5 Z")} <!-- Arrowhead at Middle Right -->
-        </g>
-      `,
-        TopToMiddle: `
-        <g>
-          ${drawLine(48, 8, 48, 48)} <!-- Vertical Line -->
-          ${drawArrowhead("M 48 54.65 L 52.5 45.65 L 48 48 L 43.5 45.65 Z")} <!-- Arrowhead at Middle Down -->
-        </g>
-      `,
-        MiddleToRight: `
-        <g>
-          ${drawLine(48, 48, 77.9, 48)} <!-- Line from Middle to Right -->
-          ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-        </g>
-      `,
-        MiddleToBottom: `
-        <g>
-          ${drawLine(48, 48, 48, 77.9)} <!-- Line from Middle to Bottom -->
-          ${drawArrowhead("M 48 84.65 L 52.5 75.65 L 48 77.9 L 43.5 75.65 Z")} <!-- Down Arrowhead -->
-        </g>
-      `,
-        MiddleToMiddle: `
-        <g>
-          ${drawCircle(48, 48, 4)} <!-- Dot in the middle -->
-        </g>
-      `,
-      },
-      fanout: {
-        Top: `
-        <g>
-          ${drawLine(48, 8, 48, 48)} <!-- Vertical Line from Top to Center -->
-          ${drawLine(48, 48, 77.9, 48)} <!-- Horizontal Line from Center to Right -->
-          ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-          ${drawLine(48, 48, 48, 77.9)} <!-- Vertical Line from Center to Bottom -->
-          ${drawArrowhead("M 48 84.65 L 52.5 75.65 L 48 77.9 L 43.5 75.65 Z")} <!-- Down Arrowhead -->
-        </g>
-      `,
-        Left: `
-        <g>
-          ${drawLine(8, 48, 48, 48)} <!-- Horizontal Line from Left to Center -->
-          ${drawLine(48, 48, 77.9, 48)} <!-- Horizontal Line from Center to Right -->
-          ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-          ${drawLine(48, 48, 48, 77.9)} <!-- Vertical Line from Center to Bottom -->
-          ${drawArrowhead("M 48 84.65 L 52.5 75.65 L 48 77.9 L 43.5 75.65 Z")} <!-- Down Arrowhead -->
-        </g>
-      `,
-        Middle: `
-        <g>
-          ${drawLine(48, 48, 77.9, 48)} <!-- Horizontal Line from Center to Right -->
-          ${drawArrowhead("M 84.65 48 L 75.65 52.5 L 77.9 48 L 75.65 43.5 Z")} <!-- Right Arrowhead -->
-          ${drawLine(48, 48, 48, 77.9)} <!-- Vertical Line from Center to Bottom -->
-          ${drawArrowhead("M 48 84.65 L 52.5 75.65 L 48 77.9 L 43.5 75.65 Z")} <!-- Down Arrowhead -->
-        </g>
-      `,
-      },
-    };
-
-    // Retrieve the appropriate SVG content based on gateType and orientation
+    // Directions point from the tile center toward a connected neighbor.
+    const tip = ([dx, dy]) => `<path d="M88 49 76 43 76 55Z" transform="rotate(${Math.atan2(dy, dx) * 180 / Math.PI} 49 49)"/>`;
+    const point = ([dx, dy], distance) => `${49 + distance * dx} ${49 + distance * dy}`;
+    const wire = (path) => `<path d="${path}" fill="none" stroke="black" stroke-width="3"/>`;
     let content = "";
-
-    if (gateSVGContent[gateType]) {
-      if (typeof gateSVGContent[gateType] === "string") {
-        content = gateSVGContent[gateType];
-      } else if (gateSVGContent[gateType][orientation]) {
-        content = gateSVGContent[gateType][orientation];
+    if (gateType === "bufc" || gateType === "bufk") {
+      const turned = gateType === "bufk";
+      // Opposite inputs need the native per-layer pairing. With one input per
+      // axis, the crossing type alone determines how the two paths connect.
+      if (!routes.length) {
+        const direction = (axis) =>
+          outputs.find((v) => v[axis])?.[axis] || -(inputs.find((v) => v[axis])?.[axis] || -1);
+        const x = direction(0), y = direction(1);
+        routes = [
+          [[-x, 0], turned ? [0, y] : [x, 0]],
+          [[0, -y], turned ? [x, 0] : [0, y]],
+        ];
       }
-    } else {
-      // Default content if gateType or orientation doesn't match
-      content = "";
+      const bend = turned ? "Q49 49" : "L";
+      for (const [input, output] of routes) {
+        content += wire(`M${point(input, 41)} ${bend} ${point(output, 30)}`) + tip(output);
+      }
+    } else if (gateType === "buf" || gateType === "fanout") {
+      for (const v of inputs) content += wire(`M${point(v, 41)} L49 49`);
+      for (const v of outputs) content += wire(`M49 49 L${point(v, 30)}`) + tip(v);
+      if (gateType === "fanout" || !(inputs.length || outputs.length)) content += '<circle cx="49" cy="49" r="6"/>';
     }
-
-    // Return the assembled SVG
     return baseSVG(content);
   }
 
@@ -1266,7 +1223,7 @@ endmodule
     }
     if (!isValidTileTransition(node, selectedNode)) {
       updateMessageArea(
-        "Invalid tile number sequence. Only transitions 1→2, 2→3, 3→4, and 4→1 are allowed.",
+        "Choose an incoming signal from the preceding clock phase.",
         "danger",
       );
       return;
@@ -1378,7 +1335,7 @@ endmodule
     }
     if (!isValidTileTransition(node, selectedNode)) {
       updateMessageArea(
-        "Invalid tile number sequence. Only transitions 1→2, 2→3, 3→4, and 4→1 are allowed.",
+        "Choose an incoming signal from the preceding clock phase.",
         "danger",
       );
       return;
@@ -1495,17 +1452,8 @@ endmodule
     return (Math.abs(dx) === 1 && dy === 0) || (dx === 0 && Math.abs(dy) === 1);
   }
 
-  // Check if tile numbers satisfy the specific sequence
   function isValidTileTransition(sourceNode, targetNode) {
-    const sourceNumber = sourceNode.data("tileNumber");
-    const targetNumber = targetNode.data("tileNumber");
-
-    return (
-      (sourceNumber === 1 && targetNumber === 2) ||
-      (sourceNumber === 2 && targetNumber === 3) ||
-      (sourceNumber === 3 && targetNumber === 4) ||
-      (sourceNumber === 4 && targetNumber === 1)
-    );
+    return targetNode.data("tileNumber") === sourceNode.data("tileNumber") % currentClock.count + 1;
   }
 
   // Modified placeGate function to return a Promise
@@ -1528,6 +1476,7 @@ endmodule
             node.data("label", `${gateType.toUpperCase()}`);
             node.data("gateType", `${gateType.toUpperCase()}`);
             node.data("hasGate", true);
+            node.data("routes", data.routes);
 
             if (data.updateFirstBufToFanout) {
               const nodeNode = cy.getElementById(
@@ -1615,78 +1564,21 @@ endmodule
     }
 
     const tileNumber = node.data("tileNumber");
-    let orientation;
-
-    if (gateType === "buf") {
-      // Set the label and background image for bufc
+    const inputs = [];
+    const outputs = [];
+    if (["buf", "fanout", "bufc", "bufk"].includes(gateType)) {
       node.data("label", "");
-      const nodePosition = node.position();
-
-      let source = "Middle";
-      const inEdges = node
-        .connectedEdges()
-        .filter((edge) => edge.data("target") === node.id());
-      // Loop through each outgoing edge to determine where the connection is coming from
-      inEdges.forEach((edge) => {
-        const sourceNode = cy.getElementById(edge.data("source"));
-        const sourcePosition = sourceNode.position();
-        if (sourcePosition.x < nodePosition.x) {
-          source = "Left";
-        } else if (sourcePosition.y < nodePosition.y) {
-          source = "Top";
-        } else {
-          console.log(sourcePosition, nodePosition);
-        }
+      const here = node.position();
+      node.connectedEdges().forEach((edge) => {
+        const incoming = edge.data("target") === node.id();
+        const neighbor = cy.getElementById(edge.data(incoming ? "source" : "target")).position();
+        const directions = incoming ? inputs : outputs;
+        directions.push([Math.sign(neighbor.x - here.x), Math.sign(neighbor.y - here.y)]);
       });
-
-      let target = "Middle";
-      const outEdges = node
-        .connectedEdges()
-        .filter((edge) => edge.data("source") === node.id());
-      // Loop through each outgoing edge to determine where the connection is coming from
-      outEdges.forEach((edge) => {
-        const targetNode = cy.getElementById(edge.data("target"));
-        const targetPosition = targetNode.position();
-
-        if (nodePosition.x < targetPosition.x) {
-          target = "Right";
-        } else if (nodePosition.y < targetPosition.y) {
-          target = "Bottom";
-        } else {
-          console.log(nodePosition, targetPosition);
-        }
-      });
-
-      orientation = source + "To" + target;
-    } else if (gateType === "fanout") {
-      node.data("label", "");
-      const nodePosition = node.position();
-
-      let source = "Middle";
-      const inEdges = node
-        .connectedEdges()
-        .filter((edge) => edge.data("target") === node.id());
-      // Loop through each outgoing edge to determine where the connection is coming from
-      inEdges.forEach((edge) => {
-        const sourceNode = cy.getElementById(edge.data("source"));
-        const sourcePosition = sourceNode.position();
-        if (sourcePosition.x < nodePosition.x) {
-          source = "Left";
-        } else if (sourcePosition.y < nodePosition.y) {
-          source = "Top";
-        } else {
-          console.log(sourcePosition, nodePosition);
-        }
-      });
-
-      orientation = source;
-    } else if (gateType === "bufc" || gateType === "bufk") {
-      // Set the label and background image for bufc
-      node.data("label", "");
     }
     node.data({
       backgroundColor: gateColor,
-      image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber, gateType, orientation))}`,
+      image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber, gateType, inputs, outputs, node.data("routes")))}`,
     });
   }
 
@@ -1786,6 +1678,9 @@ endmodule
       }
       if (!areNodesAdjacentCardinal(selectedSourceNode, node)) {
         find_path = true;
+      } else if (!isValidTileTransition(selectedSourceNode, node)) {
+        updateMessageArea("Choose a target in the next clock phase.", "danger");
+        return;
       }
 
       selectedNode = node;
@@ -1850,6 +1745,8 @@ endmodule
       success: (data) => {
         if (data.success) {
           const path = data.path;
+          // Routing can traverse empty tiles outside the current viewport.
+          if (sparseGrid) path.forEach(([x, y]) => ensureTile(x, y));
           for (let i = 0; i < path.length - 1; i++) {
             const sourceId = `node-${path[i][0]}-${path[i][1]}`;
             const targetId = `node-${path[i + 1][0]}-${path[i + 1][1]}`;
@@ -1972,6 +1869,7 @@ endmodule
           selectedNode.data("label", `${selectedSourceNode.data("label")}`);
           selectedNode.data("gateType", `${sourceGateType.toUpperCase()}`);
           selectedNode.data("hasGate", true);
+          selectedNode.data("routes", data.routes);
 
           // Reset node label and style
           selectedSourceNode.data("label", "");
@@ -2250,7 +2148,8 @@ endmodule
 
   // Handle File Selection and upload it
   $("#import-file-input").on("change", function () {
-    const file = this.files[0]; // Get the selected file
+    const file = this.files[0];
+    this.value = ""; // Selecting the same FGL after a reset must trigger another import.
     if (file) {
       const formData = new FormData();
       // Append the file with the key 'file' (as expected by the backend)
@@ -2346,10 +2245,11 @@ endmodule
     });
   }
 
-  function placeGateLocally(x, y, gateType, name) {
+  function placeGateLocally({ x, y, type: gateType, name, routes }) {
     const node = cy.getElementById(`node-${x}-${y}`);
+    if (routes) node.data("routes", routes);
     if (gateType === "pi" || gateType === "po") {
-      node.data("label", `${name}`);
+      node.data("label", name || gateType.toUpperCase());
     }
     else {
       node.data("label", `${gateType.toUpperCase()}`);

@@ -98,7 +98,7 @@
           </button>
         </div>
         <div class="workflow-group">
-          <span class="workflow-label">Refine</span>
+          <span class="workflow-label" id="refine-label">Refine</span>
           <button type="button" id="optimization-button" class="btn btn-secondary" data-bs-toggle="modal" data-bs-target="#optimizationModal">
             <i class="fas fa-sliders-h" aria-hidden="true"></i> Optimize
           </button>
@@ -248,11 +248,11 @@
                 </button>
               </div>
               <div class="gate-group" role="group" aria-label="Routing and editing tools">
-                <button type="button" id="bufc-button" class="btn btn-tool btn-outline-secondary" title="Place a straight crossing: top–bottom and left–right" aria-pressed="false">
+                <button type="button" id="bufc-button" class="btn btn-tool btn-outline-secondary" title="Place a straight crossing" aria-pressed="false">
                   <img src="{{ url_for('static', filename='gates/BUFC.svg') }}" alt="" width="25" height="25" />
                   Crossing
                 </button>
-                <button type="button" id="bufk-button" class="btn btn-tool btn-outline-secondary" title="Place a crossing: top–right and left–bottom" aria-pressed="false">
+                <button type="button" id="bufk-button" class="btn btn-tool btn-outline-secondary" title="Place a crossing with two turns" aria-pressed="false">
                   <img src="{{ url_for('static', filename='gates/BUFK.svg') }}" alt="" width="25" height="25" />
                   Crossing
                 </button>
@@ -326,7 +326,7 @@
           </div>
 
           <footer class="canvas-footer">
-            <div class="clock-legend" aria-label="Four clock phases">
+            <div class="clock-legend" aria-label="Clock phases">
               <span class="legend-label">Clock phases</span>
               <span class="clock-phase phase-1">1</span>
               <span class="clock-phase phase-2">2</span>
@@ -1371,13 +1371,13 @@
             <ol class="guide-steps">
               <li><h3>Start with your logic</h3><p>Write Verilog, import a <code>.v</code> file, or choose <strong>Try an example</strong>. The editor saves your code to the current session.</p></li>
               <li><h3>Make it a layout</h3><p>Start with <strong>Orthogonal</strong>, adjust the settings in <strong>Exact</strong> or <strong>GOLD</strong>, or choose <strong>PLANE</strong> for a crossing-free layout. A pin like <code>b#P2</code> is a second copy of input <code>b</code>. You can also create a blank layout and place gates yourself.</p></li>
-              <li><h3>Refine, verify, export</h3><p>Use <strong>Reduce wires</strong> to shorten routes or <strong>Optimize</strong> to move gates too. <strong>Design rules</strong> highlights errors in red and warnings in amber. Step through flagged tiles with the arrows, then check equivalence against your Verilog. Export an <code>.fgl</code> file to reopen your work later, or choose a visualization format.</p></li>
+              <li><h3>Refine, verify, export</h3><p>For 2DDWave layouts, use <strong>Reduce wires</strong> to shorten routes or <strong>Optimize</strong> to move gates too. <strong>Design rules</strong> highlights errors in red and warnings in amber. Step through flagged tiles with the arrows, then check equivalence against your Verilog. Export an <code>.fgl</code> file to reopen your work later, or choose a visualization format.</p></li>
             </ol>
             <div class="guide-note">
               <h3>Find your way around</h3>
               <p>Select a gate or action in the toolbar, then follow the instructions below the workspace. Drag the canvas background to pan and scroll to zoom. When the canvas is focused, use the arrow keys to pan. Press <kbd>Esc</kbd> to cancel the current action.</p>
-              <p>The four tile shades show the clock phases, progressing from 1 through 4. Use the fit button to bring the entire layout back into view.</p>
-              <div class="clock-legend" aria-label="Clock phases one through four">
+              <p>Tile shades show clock phases. Signals advance one phase per tile and wrap back to phase 1. Use the fit button to bring the entire layout back into view.</p>
+              <div class="clock-legend" aria-label="Clock phases">
                 <span class="clock-phase phase-1">1</span>
                 <span class="clock-phase phase-2">2</span>
                 <span class="clock-phase phase-3">3</span>

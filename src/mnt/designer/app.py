@@ -86,6 +86,20 @@ sidb_design_lock = threading.Lock()
 _progress = {}
 _layout_writers = set()
 _layout_revisions = {}
+
+_Direction = tuple[int, int]
+_Route = tuple[_Direction, _Direction]
+
+
+@dataclass(frozen=True)
+class _Crossing:
+    kind: str
+    # When signals enter from opposite sides, the two turns can pair in either direction.
+    routes: tuple[_Route, ...] = ()
+
+
+# Preserve the pairing while neighboring tiles are disconnected or moved.
+_crossings: dict[str, dict[tuple[int, int], _Crossing]] = {}
 _state_lock = threading.Lock()
 
 
@@ -118,6 +132,8 @@ def _with_layout_snapshot(view):
             layout = layouts.get(session_id)
             revision = _layout_revisions.get(session_id, "empty")
             copy = layout.clone() if layout is not None else None
+            if request.endpoint == "get_layout":
+                kwargs["crossings"] = _crossings.get(session_id, {}).copy()
         return view(copy, revision, **kwargs)
 
     return snapshot
@@ -220,6 +236,55 @@ def index():
     )
 
 
+def _repeating_clock(layout):
+    return layout.is_regularly_clocked() and layout.get_clocking_scheme_name() in {
+        "2DDWAVE",
+        "ROW",
+        "USE",
+        "RES",
+        "ESR",
+    }
+
+
+def _clock_map_too_large(layout, width, height):
+    # A sparse FGL can specify huge dimensions. Only non-repeating maps need a phase per tile.
+    return width * height > 1_000_000 and not _repeating_clock(layout)
+
+
+def _clock_name(layout):
+    name = layout.get_clocking_scheme_name()
+    return name if layout.is_regularly_clocked() else f"{name} (custom)"
+
+
+def _clock_grid(layout):
+    """Read one repeating period for regular Bench schemes, or all zones for custom clocking."""
+    name, count = _clock_name(layout), layout.num_clocks()
+    width, height = layout.width(), layout.height()
+    if _repeating_clock(layout):
+        width, height = min(width, count), min(height, count)
+    return {
+        "name": name,
+        "count": count,
+        "rows": [[layout.get_clock_number((x, y)) + 1 for x in range(width)] for y in range(height)],
+    }
+
+
+def _can_crop(layout):
+    if any(not layout.is_within_bounds(tile) for tile in layout.obstructed_coordinates()):
+        return False
+    if any(not layout.is_within_bounds(tile) for edge in layout.obstructed_connections() for tile in edge):
+        return False
+    # pyfiction exposes no list of overrides or holds. Its FGL writer validates
+    # their bounds without walking a potentially huge grid of empty tiles.
+    if not layout.is_regularly_clocked() or layout.num_se():
+        with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
+            try:
+                write_fgl_layout(layout, str(Path(directory) / "crop.fgl"))
+            except ValueError:
+                return False
+    return True
+
+
 @app.post("/create_layout", defaults={"reset": False})
 @app.post("/reset_layout", defaults={"reset": True})
 @_edits_layout
@@ -235,14 +300,23 @@ def create_layout(reset):
         extent = (width, height, 2)
         if layout is None or reset:
             layouts[session_id] = cartesian_gate_layout(extent, "2DDWave", "Layout")
+            _crossings.pop(session_id, None)
         else:
+            if _clock_map_too_large(layout, width, height):
+                return jsonify(success=False, error="The custom clock map exceeds one million tiles."), 422
             _, maximum = layout.bounding_box()
             if maximum is not None and (maximum.x >= width or maximum.y >= height):
                 return jsonify({"success": False, "error": "Layout dimensions would hide existing gates."}), 400
             if (layout.width(), layout.height()) == (width, height):
-                return jsonify(success=True, revision=_layout_revisions.get(session_id, "empty"))
-            layout.resize(extent)
-        return _layout_updated()
+                return jsonify(
+                    success=True, revision=_layout_revisions.get(session_id, "empty"), clocking=_clock_grid(layout)
+                )
+            candidate = layout.clone()
+            candidate.resize(extent)
+            if (width < layout.width() or height < layout.height()) and not _can_crop(candidate):
+                return jsonify(success=False, error="Cannot crop clock settings, delays or routing restrictions."), 422
+            layouts[session_id] = candidate
+        return _layout_updated(clocking=_clock_grid(layouts[session_id]))
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -293,28 +367,84 @@ def _gate_layer(layout, x, y):
     return 1 if layout.layers() > 1 and layout.is_empty_tile((x, y, 0)) else 0
 
 
-def _crossing_layer(layout, x, y, gate_type, *, east):
-    # Imported crossings can use either layer order. Follow existing outputs first.
+def _opposed_ports(layout, x, y):
+    """Return port directions for clocking with two opposite inputs, as in CFE."""
+    if not x or not y:
+        return None
+    # Ask about the phases directly. Neighbor enumeration drops the east/south
+    # port if a resize temporarily crops the empty tile at that end of a wire.
+    horizontal = ((-1, 0), (1, 0))
+    vertical = ((0, -1), (0, 1))
+    for inputs, outputs in ((horizontal, vertical), (vertical, horizontal)):
+        if all(layout.is_outgoing_clocked((x + dx, y + dy), (x, y)) for dx, dy in inputs) and all(
+            layout.is_outgoing_clocked((x, y), (x + dx, y + dy)) for dx, dy in outputs
+        ):
+            return inputs, outputs
+    return None
+
+
+def _opposed_routes(layout, x, y, previous=()):
+    """Pair the two turns by native layer. An axis alone cannot identify either wire."""
+    ports = _opposed_ports(layout, x, y)
+    if not ports:
+        return ()
+    inputs, outputs = ports
+    if previous:
+        # A move can reverse the local signal flow. Keep each wire on its layer.
+        if previous[0][0] in inputs:
+            return previous
+        return tuple((target, source) for source, target in previous)
+
+    def by_layer(directions, *, incoming):
+        # If one end is missing, its partner is the remaining port.
+        for z in (0, 1):
+            wire = layout.find_object((x, y, z))
+            ends = _input_tiles(layout, wire) if incoming else [layout.get_tile(p.object) for p in layout.sinks(wire)]
+            if ends:
+                if (ends[0].x - x, ends[0].y - y) != directions[z]:
+                    return directions[::-1]
+                break
+        return directions
+
+    return tuple(zip(by_layer(inputs, incoming=True), by_layer(outputs, incoming=False), strict=True))
+
+
+def _crossing_layer(layout, x, y, gate_type, nx, ny, *, incoming=False):
+    """Find the wire serving a neighboring tile, regardless of native layer order."""
+    crossing = _crossings.get(session["session_id"], {}).get((x, y))
+    if routes := _opposed_routes(layout, x, y, crossing.routes if crossing else ()):
+        for z, (source, target) in enumerate(routes):
+            if (source if incoming else target) == (nx - x, ny - y):
+                return z
+        return None
+
+    horizontal = nx != x
+    if incoming and gate_type == "bufk":
+        horizontal = not horizontal
     for z in (0, 1):
-        if layout.has_eastern_outgoing_signal((x, y, z)):
-            return z if east else 1 - z
-        if layout.has_southern_outgoing_signal((x, y, z)):
-            return 1 - z if east else z
-    from_west = east == (gate_type == "bufc")
+        wire = layout.find_object((x, y, z))
+        if wire is not None and (sinks := layout.sinks(wire)):
+            return z if (layout.get_tile(sinks[0].object).x != x) == horizontal else 1 - z
+    horizontal_input = horizontal == (gate_type == "bufc")
     for z in (0, 1):
-        if layout.has_western_incoming_signal((x, y, z)):
-            return z if from_west else 1 - z
-        if layout.has_northern_incoming_signal((x, y, z)):
-            return 1 - z if from_west else z
-    # In a newly placed crossing the upper wire faces east.
-    return int(east)
+        wire = layout.find_object((x, y, z))
+        if wire is not None and (inputs := _input_tiles(layout, wire)):
+            return z if (inputs[0].x != x) == horizontal_input else 1 - z
+    # In a newly placed crossing the upper wire has a horizontal output.
+    return int(horizontal)
+
+
+def _valid_step(layout, sx, sy, tx, ty):
+    return abs(tx - sx) + abs(ty - sy) == 1 and layout.is_outgoing_clocked((sx, sy), (tx, ty))
 
 
 def _source_object(layout, x, y, gate_type, target_x, target_y):
     if gate_type in ("bufc", "bufk"):
-        if (target_x - x, target_y - y) not in ((1, 0), (0, 1)):
+        if abs(target_x - x) + abs(target_y - y) != 1:
             return None
-        z = _crossing_layer(layout, x, y, gate_type, east=x < target_x)
+        z = _crossing_layer(layout, x, y, gate_type, target_x, target_y)
+        if z is None:
+            return None
     else:
         z = _gate_layer(layout, x, y)
     return layout.find_object((x, y, z))
@@ -375,13 +505,17 @@ def place_gate():
             if key not in params:
                 continue
             position = params[key]["position"]
-            source = _source_object(layout, int(position["x"]), int(position["y"]), params[key]["gate_type"], x, y)
+            sx, sy = int(position["x"]), int(position["y"])
+            source = _source_object(layout, sx, sy, params[key]["gate_type"], x, y)
             if error := _fanout_error(layout, source):
                 return jsonify({"success": False, "error": error})
+            if not _valid_step(layout, sx, sy, x, y):
+                return jsonify(success=False, error="Choose an adjacent input in the preceding clock phase.")
             if source in sources:
                 return jsonify({"success": False, "error": "Choose two different inputs."})
             sources.append(source)
 
+        routes = ()
         if gate_type == "pi":
             layout.create_pi("", (x, y))
         elif gate_type == "po":
@@ -393,15 +527,22 @@ def place_gate():
         elif gate_type in binary:
             binary[gate_type](*sources, (x, y))
         else:
+            first, second = map(layout.get_tile, sources)
+            opposed = (first.x == x) == (second.x == x)
+            if opposed and (gate_type != "bufk" or not _opposed_ports(layout, x, y)):
+                return jsonify(success=False, error="Opposite inputs require a tile clocked for two turns.")
             if layout.layers() == 1:
                 layout.resize((layout.width(), layout.height(), 2))
-            first = layout.get_tile(sources[0])
-            upper_is_first = first.x < x if gate_type == "bufc" else first.y < y
+            # For opposite inputs, route the first selection to the west or north.
+            upper_is_first = not opposed and (first.x != x) == (gate_type == "bufc")
             lower, upper = reversed(sources) if upper_is_first else sources
             layout.create_buf(lower, (x, y, 0))
             layout.create_buf(upper, (x, y, 1))
+            routes = _opposed_routes(layout, x, y)
+            _crossings.setdefault(session["session_id"], {})[x, y] = _Crossing(gate_type, routes)
 
         return _layout_updated(
+            routes=routes,
             updateFirstBufToFanout=len(sources) >= 1 and layout.fanout_size(sources[0]) == 2,
             updateSecondBufToFanout=len(sources) == 2 and layout.fanout_size(sources[1]) == 2,
         )
@@ -429,6 +570,7 @@ def delete_gate():
                 found = True
         if not found:
             return jsonify({"success": False, "error": "Gate not found at the specified position."})
+        _crossings.get(session["session_id"], {}).pop((x, y), None)
         return _layout_updated()
     except RequestEntityTooLarge:
         raise
@@ -457,20 +599,19 @@ def connect_gates():
         sx, sy = int(data["source_x"]), int(data["source_y"])
         tx, ty = int(data["target_x"]), int(data["target_y"])
         source_type, target_type = data["source_gate_type"], data["target_gate_type"]
-        if source_type in ("bufc", "bufk") or target_type in ("bufc", "bufk"):
-            if data["find_path"]:
-                return jsonify(
-                    {"success": False, "error": "Create a connected buffer next to the crossing before routing."}
-                )
-            if (tx - sx, ty - sy) not in ((1, 0), (0, 1)):
-                return jsonify({"success": False, "error": "Crossing connections must run east or south."})
+        crossing = source_type in ("bufc", "bufk") or target_type in ("bufc", "bufk")
+        if crossing and data["find_path"]:
+            return jsonify(success=False, error="Create a connected buffer next to the crossing before routing.")
+        if not data["find_path"] and not _valid_step(layout, sx, sy, tx, ty):
+            return jsonify(success=False, error="Choose an adjacent tile in the next clock phase.")
 
         source = _source_object(layout, sx, sy, source_type, tx, ty)
         if error := _fanout_error(layout, source):
             return jsonify({"success": False, "error": error})
         if target_type in ("bufc", "bufk"):
-            east = (sx < tx) == (target_type == "bufc")
-            tz = _crossing_layer(layout, tx, ty, target_type, east=east)
+            tz = _crossing_layer(layout, tx, ty, target_type, sx, sy, incoming=True)
+            if tz is None:
+                return jsonify(success=False, error="No crossing input faces the selected source.")
         else:
             tz = _gate_layer(layout, tx, ty)
         target = layout.find_object((tx, ty, tz))
@@ -526,6 +667,9 @@ def move_gate():
         if data["source_gate_type"] in ("bufc", "bufk") and (len(nodes) < 2 or None in nodes):
             return jsonify({"success": False, "error": "Crossing gate is incomplete."}), 400
 
+        if data["source_gate_type"] == "bufc" and _opposed_ports(layout, tx, ty):
+            return jsonify(success=False, error="This tile requires a crossing with two turns."), 400
+
         # Moving in the editor detaches the old wires. Native moves preserve connections.
         for z, node in enumerate(nodes):
             if node is None:
@@ -537,7 +681,14 @@ def move_gate():
                     layout.disconnect(layout_input_port(node, index))
             layout.move_object(node, (tx, ty, z))
 
-        return _layout_updated(updateGateType=data["source_gate_type"] == "fanout")
+        routes = ()
+        if data["source_gate_type"] in ("bufc", "bufk"):
+            crossings = _crossings.setdefault(session["session_id"], {})
+            previous = crossings.pop((sx, sy), _Crossing(data["source_gate_type"]))
+            if previous.kind == "bufk":
+                routes = _opposed_routes(layout, tx, ty, previous.routes)
+            crossings[tx, ty] = _Crossing(previous.kind, routes or previous.routes)
+        return _layout_updated(updateGateType=data["source_gate_type"] == "fanout", routes=routes)
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -705,7 +856,7 @@ def layout_report(layout, revision):
         return jsonify(
             success=True,
             revision=revision,
-            clocking=layout.get_clocking_scheme_name(),
+            clocking=_clock_name(layout),
             width=layout.width(),
             height=layout.height(),
             inputs=layout.num_pis(),
@@ -748,7 +899,7 @@ def export_cell_layout(layout, _revision, technology):
             return jsonify(success=False, error="Resolve design rule errors before exporting cells."), 422
         options = {}
         if technology == "sidb":
-            if not layout.is_clocking_scheme("2DDWAVE"):
+            if not sidb_design.is_2ddwave(layout):
                 return jsonify(success=False, error="Bestagon needs 2DDWave clocking. Try QCA or molecular QCA."), 422
             cells = apply_bestagon_library(hexagonalization(layout))
             count = cells.num_dots()
@@ -891,6 +1042,9 @@ def import_layout():
             except fgl_parsing_error:
                 return jsonify({"success": False, "error": "Select a valid Cartesian FGL layout."}), 400
 
+        if _clock_map_too_large(layout, layout.width(), layout.height()):
+            return jsonify(success=False, error="The custom clock map exceeds one million tiles."), 422
+
         # Valid FGL can contain gates that the editor cannot render.
         try:
             return _store_layout(layout)
@@ -905,14 +1059,20 @@ def import_layout():
 
 @app.route("/get_layout", methods=["GET"])
 @_with_layout_snapshot
-def get_layout(layout, revision):
+def get_layout(layout, revision, crossings):
     try:
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
         # Extract layout data
-        layout_dimensions, gates = get_layout_information(layout)
-        return jsonify(success=True, revision=revision, layoutDimensions=layout_dimensions, gates=gates)
+        layout_dimensions, gates = get_layout_information(layout, crossings)
+        return jsonify(
+            success=True,
+            revision=revision,
+            layoutDimensions=layout_dimensions,
+            clocking=_clock_grid(layout),
+            gates=gates,
+        )
     except Exception:
         return _internal_error_response()
 
@@ -998,6 +1158,7 @@ def import_verilog_code():
 
 def _store_layout(layout, *, source=None, **details):
     dimensions, gates = get_layout_information(layout)
+    clocking = _clock_grid(layout)
     session_id = session["session_id"]
     with _state_lock:
         # Each successful save/import replaces the network, even in another tab.
@@ -1006,7 +1167,10 @@ def _store_layout(layout, *, source=None, **details):
                 success=False, error="Verilog changed during placement. Reload the page before trying again."
             ), 409
         layouts[session_id] = layout
-    return _layout_updated(layoutDimensions=dimensions, gates=gates, **details)
+        _crossings[session_id] = {
+            (g["x"], g["y"]): _Crossing(g["type"], g.get("routes", ())) for g in gates if g["type"] in ("bufc", "bufk")
+        }
+    return _layout_updated(layoutDimensions=dimensions, clocking=clocking, gates=gates, **details)
 
 
 def _placement_error(network, max_nodes):
@@ -1223,6 +1387,8 @@ def apply_exact(on_progress, network):
 def _refinement_error(layout):
     if not layout:
         return "Create or import a layout first."
+    if not sidb_design.is_2ddwave(layout):
+        return "Optimization and wire reduction require 2DDWave clocking."
     _, errors = gate_level_drvs(layout)
     if errors:
         return f"Fix the {errors} design rule {'error' if errors == 1 else 'errors'} before refining this layout."
@@ -1283,7 +1449,7 @@ def _input_tiles(layout, node):
     return [layout.get_tile(source) for source in layout.inputs(node) if source is not None]
 
 
-def _crossing_type(layout, x, y):
+def _crossing_type(layout, x, y, crossings):
     # Connected native/FGL layouts may use either layer order. Actual wiring takes precedence.
     for z in (0, 1):
         wire = layout.find_object((x, y, z))
@@ -1293,16 +1459,19 @@ def _crossing_type(layout, x, y):
             outgoing = layout.get_tile(sinks[0].object)
             return "bufc" if incoming[0].x == outgoing.x or incoming[0].y == outgoing.y else "bufk"
 
-    # Input-only crossings created here encode intent in their east-facing upper wire.
+    if crossings and (x, y) in crossings:
+        return crossings[x, y].kind
+
+    # Input-only crossings created here encode intent in their horizontal-output upper wire.
     for z in (1, 0):
         incoming = _input_tiles(layout, layout.find_object((x, y, z)))
         if incoming:
-            straight = incoming[0].x < x if z == 1 else incoming[0].y < y
+            straight = incoming[0].x != x if z == 1 else incoming[0].y != y
             return "bufc" if straight else "bufk"
     return "bufk"
 
 
-def get_layout_information(layout):
+def get_layout_information(layout, crossings=None):
     dimensions = {"x": layout.width(), "y": layout.height()}
     gates = []
     objects = (*layout.pis(), *layout.gates(), *layout.wires(), *layout.pos())
@@ -1312,12 +1481,15 @@ def get_layout_information(layout):
         node = layout.find_object((x, y, z))
         name = ""
         inputs = _input_tiles(layout, node)
+        routes = ()
         if layout.is_pi(node) or layout.is_po(node):
             gate_type = "pi" if layout.is_pi(node) else "po"
             name = layout.get_name(node)
         elif layout.is_wire(node):
             if z == 0 and layout.layers() > 1 and not layout.is_empty_tile((x, y, 1)):
-                gate_type = _crossing_type(layout, x, y)
+                cached = crossings.get((x, y)) if crossings else None
+                routes = _opposed_routes(layout, x, y, cached.routes if cached else ())
+                gate_type = "bufk" if routes else _crossing_type(layout, x, y, crossings)
                 inputs.extend(_input_tiles(layout, layout.find_object((x, y, 1))))
             else:
                 gate_type = "fanout" if layout.fanout_size(node) == 2 else "buf"
@@ -1345,6 +1517,7 @@ def get_layout_information(layout):
                 "type": gate_type,
                 "connections": [{"sourceX": tile.x, "sourceY": tile.y} for tile in inputs],
                 "name": name,
+                **({"routes": routes} if routes else {}),
             }
         )
     return dimensions, gates
