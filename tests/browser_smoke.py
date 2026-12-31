@@ -65,6 +65,11 @@ def test_import_edit_and_export(page, live_url):
     page.locator("#cell-fit").click()
     page.keyboard.press("Escape")
     expect(page.locator("#inspectorModal")).to_be_hidden()
+    page.locator("#x-dimension").fill("200")
+    page.locator("#y-dimension").fill("200")
+    page.locator("#resize-button").click()
+    expect(page.locator("#layout-gates")).to_contain_text("Zoom in to edit empty tiles")
+    expect(page.locator("#layout-gates")).not_to_contain_text("0 occupied tiles")
     # Simulate another tab replacing the layout while this canvas still shows the original.
     token = page.locator('meta[name="csrf-token"]').get_attribute("content")
     replaced = page.request.post(f"{live_url}reset_layout", headers={"X-CSRF-Token": token}, data={"x": 2, "y": 2})

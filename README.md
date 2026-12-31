@@ -130,6 +130,7 @@ The canvas uses the clock phases from the imported layout. The legend shows the 
 follow the signal direction even when a wire runs north or west. Resizing keeps the scheme. Reset starts
 a new 2DDWave layout. Custom clock maps that need a separate phase for every tile are limited to one million
 tiles. This limit does not apply to the repeating 2DDWave, USE, ESR, RES and ROW schemes.
+On grids larger than 10,000 tiles, zoom in to reveal empty tiles for editing. Occupied tiles stay visible at every scale.
 **Optimize** and **Reduce wires** are available only for 2DDWave layouts.
 
 Designer reads legacy Cartesian layouts and writes FGL v2. Complete any missing connections and check the design

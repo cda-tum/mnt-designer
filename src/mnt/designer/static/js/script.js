@@ -26,7 +26,12 @@ $(document).ready(() => {
   let currentRule = 0;
   let valid_verilog = false;
   let layoutDimensions = { x: 0, y: 0 };
-  let phaseCount;
+  let currentClock;
+  const tilePitch = 60;
+  let sparseGrid = false;
+  let drawingBackground = false;
+  let zoomHint = "";
+  let emptyImages;
   const tileColors = {
     1: "#ffffff", // White
     2: "#bfbfbf", // Light Gray
@@ -232,8 +237,18 @@ endmodule
     cy.nodes().ungrabify();
     cy.on("tapstart", () => document.getElementById("cy").focus({ preventScroll: true }));
 
+    let viewportFrame;
+    cy.on("viewport resize", () => {
+      if (!sparseGrid || viewportFrame) return;
+      viewportFrame = requestAnimationFrame(() => {
+        viewportFrame = null;
+        if (sparseGrid) refreshEmptyTiles();
+      });
+    });
+
     let statusFrame;
     cy.on("add remove data", () => {
+      if (drawingBackground) return;
       layoutRevision += 1;
       if (ruleResults) clearRules();
       if (statusFrame) return;
@@ -308,7 +323,7 @@ endmodule
     $("#layout-size").text(layoutDimensions.x ? `${layoutDimensions.x} × ${layoutDimensions.y}` : "—");
     const occupied = cy.nodes("[?hasGate]").length;
     $("#inspect-button").prop("disabled", !occupied);
-    $("#layout-gates").text(`${occupied} occupied tiles`);
+    $("#layout-gates").text(`${occupied} occupied tiles${zoomHint}`);
     $("#canvas-empty").prop("hidden", cy.nodes().length > 0);
   }
 
@@ -323,7 +338,7 @@ endmodule
     // Apply styles once, after all gates and connections are in place.
     cy.batch(() => {
       cy.elements().remove();
-      createGridNodes(layoutDimensions.x, layoutDimensions.y, clocking);
+      createGridNodes(layoutDimensions.x, layoutDimensions.y, clocking, gates);
 
       gates.forEach((gate) => {
         placeGateLocally(gate);
@@ -871,6 +886,7 @@ endmodule
               data: JSON.stringify({ x: xDimension, y: yDimension }),
               success: function (data) {
                 if (data.success) {
+                  cancelPlacement(false);
                   cy.batch(() => createGridNodes(xDimension, yDimension, data.clocking));
                   canvasRevision = data.revision;
                   cy.fit(cy.elements(), 32);
@@ -992,8 +1008,9 @@ endmodule
     updateMessageArea("Editor cleared. Saving the empty editor…", "info");
   });
 
-  function createGridNodes(newX, newY, { name, count, rows }) {
-    phaseCount = count;
+  function createGridNodes(newX, newY, clocking, gates) {
+    currentClock = clocking;
+    const { name, count } = clocking;
     const canRefine = name === "2DDWAVE";
     $("#optimization-button, #wiring-button").prop("disabled", !canRefine);
     $("#refine-label").text(canRefine ? "Refine" : "Refine · Requires 2DDWave");
@@ -1003,44 +1020,83 @@ endmodule
       key.querySelectorAll(".clock-phase").forEach((el, i) => el.classList.toggle("d-none", i >= count));
     });
 
-    // Remove cropped tiles together to avoid rebuilding the element pool per tile.
-    cy.remove(cy.nodes().filter((node) => node.data("x") >= newX || node.data("y") >= newY));
+    // Resize keeps the occupied tiles and edges on the canvas.
+    if (!gates) {
+      cy.remove(cy.nodes("[!hasGate]"));
+      cy.nodes(".corner").removeClass("corner");
+    }
+    layoutDimensions = { x: newX, y: newY };
+    emptyImages = Array.from({ length: count }, (_, i) => `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(i + 1))}`);
+    zoomHint = "";
+    sparseGrid = newX * newY > 10_000;
+    if (sparseGrid) {
+      // Occupied tiles always exist, even offscreen. Corners give Fit the full extent.
+      if (gates) cy.add(gates.map(({ x, y }) => gridNode(x, y)));
+      for (const [x, y] of [[0, 0], [newX - 1, newY - 1]]) {
+        ensureTile(x, y).addClass("corner");
+      }
+    } else {
+      fillGrid(0, 0, newX, newY);
+    }
+    updateLayoutStatus();
+  }
 
-    // Add new nodes if necessary
-    for (let i = 0; i < newX; i++) {
-      for (let j = 0; j < newY; j++) {
-        // Check if the node already exists
-        const nodeId = `node-${i}-${j}`;
-        if (cy.getElementById(nodeId).length === 0) {
-          // Node doesn't exist, add it
-          const row = rows[j % rows.length];
-          const tileNumber = row[i % row.length];
-          const tileColor = tileColors[tileNumber];
+  function gridNode(x, y) {
+    const { rows } = currentClock;
+    const row = rows[y % rows.length];
+    const tileNumber = row[x % row.length];
+    const color = tileColors[tileNumber];
+    return {
+      data: {
+        id: `node-${x}-${y}`, x, y, tileNumber, color, backgroundColor: color,
+        image: emptyImages[tileNumber - 1], label: "", gateType: "", hasGate: false,
+      },
+      position: { x: tilePitch * x, y: tilePitch * y },
+      locked: true,
+    };
+  }
 
-          cy.add({
-            data: {
-              id: nodeId,
-              label: "", // Gate label, initially empty
-              gateType: "",
-              x: i,
-              y: j,
-              tileNumber: tileNumber,
-              color: tileColor,
-              backgroundColor: tileColor,
-              image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber))}`,
-              hasGate: false,
-            },
-            position: { x: i * 60, y: j * 60 },
-            locked: true,
-          });
-        }
+  function ensureTile(x, y) {
+    const existing = cy.getElementById(`node-${x}-${y}`);
+    return existing.length ? existing : cy.add(gridNode(x, y));
+  }
+
+  function fillGrid(left, top, right, bottom) {
+    const tiles = [];
+    for (let y = top; y < bottom; y++) {
+      for (let x = left; x < right; x++) {
+        if (!cy.hasElementWithId(`node-${x}-${y}`)) tiles.push(gridNode(x, y));
       }
     }
+    if (tiles.length) cy.add(tiles);
+  }
 
-    // Update the layout dimensions
-    layoutDimensions.x = newX;
-    layoutDimensions.y = newY;
-    updateLayoutStatus();
+  function refreshEmptyTiles() {
+    // At overview scale even a sparse FGL may cover millions of empty tiles.
+    const { x1, y1, x2, y2 } = cy.extent();
+    const left = Math.max(0, Math.floor(x1 / tilePitch) - 1);
+    const top = Math.max(0, Math.floor(y1 / tilePitch) - 1);
+    const right = Math.min(layoutDimensions.x, Math.ceil(x2 / tilePitch) + 1);
+    const bottom = Math.min(layoutDimensions.y, Math.ceil(y2 / tilePitch) + 1);
+    const detailed = (right - left) * (bottom - top) <= 2000;
+    drawingBackground = true;
+    try {
+      cy.batch(() => {
+        cy.remove(cy.nodes("[!hasGate]").filter((tile) => {
+          if (tile.hasClass("corner") || tile.id() === selectedNode?.id()) return false;
+          const { x, y } = tile.data();
+          return !detailed || x < left || x >= right || y < top || y >= bottom;
+        }));
+        if (detailed) fillGrid(left, top, right, bottom);
+      });
+    } finally {
+      drawingBackground = false;
+    }
+    const hint = detailed ? "" : " · Zoom in to edit empty tiles";
+    if (hint !== zoomHint) {
+      zoomHint = hint;
+      updateLayoutStatus();
+    }
   }
 
   function createTileNumberSVG(number, gateType, inputs = [], outputs = [], routes = []) {
@@ -1397,7 +1453,7 @@ endmodule
   }
 
   function isValidTileTransition(sourceNode, targetNode) {
-    return targetNode.data("tileNumber") === sourceNode.data("tileNumber") % phaseCount + 1;
+    return targetNode.data("tileNumber") === sourceNode.data("tileNumber") % currentClock.count + 1;
   }
 
   // Modified placeGate function to return a Promise
@@ -1689,6 +1745,8 @@ endmodule
       success: (data) => {
         if (data.success) {
           const path = data.path;
+          // Routing can traverse empty tiles outside the current viewport.
+          if (sparseGrid) path.forEach(([x, y]) => ensureTile(x, y));
           for (let i = 0; i < path.length - 1; i++) {
             const sourceId = `node-${path[i][0]}-${path[i][1]}`;
             const targetId = `node-${path[i + 1][0]}-${path[i + 1][1]}`;
@@ -2191,7 +2249,7 @@ endmodule
     const node = cy.getElementById(`node-${x}-${y}`);
     if (routes) node.data("routes", routes);
     if (gateType === "pi" || gateType === "po") {
-      node.data("label", `${name}`);
+      node.data("label", name || gateType.toUpperCase());
     }
     else {
       node.data("label", `${gateType.toUpperCase()}`);
