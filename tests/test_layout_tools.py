@@ -23,8 +23,6 @@ def test_plane_duplicate_inputs_survive_fgl_roundtrip(client):
     result = post(client, "/apply_plane")
     assert result["duplicateInputs"] == 1
     assert not any(gate["type"] in {"bufc", "bufk"} for gate in result["gates"])
-    assert post(client, "/check_equivalence")["equivalence"] in {"STRONG", "WEAK"}
-
     exported = client.get("/export_layout")
     assert exported.status_code == 200
     post(client, "/reset_layout", {"x": 1, "y": 1})
@@ -32,7 +30,7 @@ def test_plane_duplicate_inputs_survive_fgl_roundtrip(client):
     assert imported.get_json()["success"]
     assert client.get("/get_layout").get_json()["gates"] == result["gates"]
     verification = post(client, "/check_equivalence")
-    assert verification["equivalence"] in {"STRONG", "WEAK"}
+    assert verification["equivalence"] == "STRONG"
     assert verification["tiedInputs"]
 
 
@@ -66,6 +64,7 @@ def test_rejected_and_unchanged_edits_preserve_the_inspected_layout(client, monk
     result = post(client, "/apply_orthogonal")
     headers = {"X-Layout-Revision": result["revision"]}
     assert client.post("/create_layout", json={"x": 0, "y": 0}).status_code == 400
+    post(client, "/create_layout", dict(result["layoutDimensions"], grid="cartesian", scheme="2DDWAVE"))
     monkeypatch.setattr(designer, "wiring_reduction", lambda *_args, **_kwargs: None)
     assert post(client, "/apply_wiring_reduction")["changed"] is False
     assert client.get("/export_qca_layout?format=qca", headers=headers).status_code == 200
@@ -89,6 +88,13 @@ def test_wiring_reduction_shortens_wires_and_rejects_broken_layout(client):
     assert client.get("/get_layout").get_json() == broken
 
 
+def same_session(client):
+    other = designer.app.test_client()
+    other.set_cookie("session", client.get_cookie("session").value)
+    other.environ_base["HTTP_X_CSRF_TOKEN"] = client.environ_base["HTTP_X_CSRF_TOKEN"]
+    return other
+
+
 def test_progress_is_visible_only_to_its_session_while_running(client, monkeypatch):
     post(client, "/save_verilog_code", {"code": VERILOG})
     started, resume = Event(), Event()
@@ -101,13 +107,12 @@ def test_progress_is_visible_only_to_its_session_while_running(client, monkeypat
         return orthogonal(network)
 
     monkeypatch.setattr(designer, "orthogonal", blocked)
-    worker = designer.app.test_client()
-    worker.set_cookie("session", client.get_cookie("session").value)
+    worker = same_session(client)
     other = designer.app.test_client()
     authorize(other)
     run_id = "0123456789abcdef" * 2
     path = f"/progress/{run_id}"
-    headers = {"X-CSRF-Token": client.environ_base["HTTP_X_CSRF_TOKEN"], "X-Progress-ID": run_id}
+    headers = {"X-Progress-ID": run_id}
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(worker.post, "/apply_orthogonal", json={}, headers=headers)
         try:
@@ -125,9 +130,7 @@ def test_new_source_discards_stale_placement(client, monkeypatch):
     post(client, "/save_verilog_code", {"code": VERILOG})
     post(client, "/create_layout", {"x": 6, "y": 5})
     original = client.get("/get_layout").get_json()
-    other = designer.app.test_client()
-    other.set_cookie("session", client.get_cookie("session").value)
-    other.environ_base["HTTP_X_CSRF_TOKEN"] = client.environ_base["HTTP_X_CSRF_TOKEN"]
+    other = same_session(client)
     orthogonal = designer.orthogonal
 
     def change_source(network, **kwargs):

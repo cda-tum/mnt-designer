@@ -11,15 +11,18 @@ from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from mnt.pyfiction.layouts import cartesian_gate_layout
-from mnt.pyfiction.layouts.io import read_fgl_layout, write_fgl_layout
+from mnt.designer import grids
+from mnt.designer.grids import GateLayout
+from mnt.pyfiction.layouts import hexagonal_gate_layout
+from mnt.pyfiction.layouts.io import write_fgl_layout
 from mnt.pyfiction.physical_design import hexagonalization
+from mnt.pyfiction.sidb import sidb_layout
 from mnt.pyfiction.sidb.generators import (
     design_sidb_gates_mode,
     on_the_fly_sidb_circuit_design,
     sidb_complex_gate_design_policy,
 )
-from mnt.pyfiction.sidb.io import color_mode, write_sidb_layout_svg, write_sqd_layout
+from mnt.pyfiction.sidb.io import sidb_lattice_mode, write_sidb_layout_svg, write_sqd_layout
 from mnt.pyfiction.verification import gate_level_drvs
 
 MODES = ("QUICKCELL", "AUTOMATIC_EXHAUSTIVE_GATE_DESIGNER", "RANDOM")
@@ -32,14 +35,19 @@ class InvalidLayoutError(ValueError):
     """The layout cannot safely be converted to an SiDB circuit."""
 
 
-def is_2ddwave(layout: cartesian_gate_layout) -> bool:
-    """A custom map can keep the scheme name even when its signal directions change."""
-    return layout.is_regularly_clocked() and layout.is_clocking_scheme("2DDWAVE")
+def mapping_error(layout: GateLayout) -> str | None:
+    if not (grids.is_2ddwave(layout) or grids.is_hex_row(layout)):
+        return "SiDB mapping requires Cartesian 2DDWave or hexagonal ROW clocking."
+    return grids.conversion_error(layout)
 
 
-def _validate_layout(layout: cartesian_gate_layout) -> None:
-    if not is_2ddwave(layout):
-        raise InvalidLayoutError("SiDB gate design requires a 2DDWave-clocked layout.")
+def bestagon_grid(layout: GateLayout) -> hexagonal_gate_layout:
+    return layout if isinstance(layout, hexagonal_gate_layout) else hexagonalization(layout)
+
+
+def _validate_layout(layout: GateLayout) -> None:
+    if error := mapping_error(layout):
+        raise InvalidLayoutError(error)
     _, errors = gate_level_drvs(layout, print_report=False)
     if errors:
         raise InvalidLayoutError(
@@ -47,8 +55,18 @@ def _validate_layout(layout: cartesian_gate_layout) -> None:
         )
 
 
+def write_svg(circuit: sidb_layout, filename: str, *, preview: bool = False) -> None:
+    # Empty lattice sites cost about 175 bytes per dimer, even for a handful of SiDBs.
+    lo, hi = circuit.bounding_box()
+    dimers = (hi.x - lo.x + 1) * (hi.y - lo.y + 1)
+    if preview or dimers > 100_000:
+        write_sidb_layout_svg(circuit, filename, lattice_mode=sidb_lattice_mode.HIDE_LATTICE, sidb_size=1.15)
+    else:
+        write_sidb_layout_svg(circuit, filename)
+
+
 def write_layout(
-    layout: cartesian_gate_layout,
+    layout: GateLayout,
     filename: str,
     count: int,
     mode: str,
@@ -143,7 +161,7 @@ def main() -> int:
         with report_lock, suppress(OSError):
             args.progress_file.write_text(json.dumps((task, completed, total)), encoding="utf-8")
 
-    layout = read_fgl_layout(args.source)
+    layout = grids.read_layout(args.source)
     try:
         _validate_layout(layout)
     except InvalidLayoutError as error:
@@ -156,7 +174,7 @@ def main() -> int:
         if any(value != parser.get_default(name) for name, value in physical.items()):
             policy = sidb_complex_gate_design_policy.DESIGN_ON_THE_FLY
         circuit = on_the_fly_sidb_circuit_design(
-            hexagonalization(layout),
+            bestagon_grid(layout),
             timeout=args.timeout,
             on_progress=report if args.progress_file else None,
             design_mode=design_sidb_gates_mode[args.mode],
@@ -172,7 +190,7 @@ def main() -> int:
     if Path(args.output).suffix == ".sqd":
         write_sqd_layout(circuit, args.output)
     else:
-        write_sidb_layout_svg(circuit, args.output, color_background=color_mode.DARK)
+        write_svg(circuit, args.output)
     return 0
 
 

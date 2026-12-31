@@ -51,6 +51,24 @@
     />
   </head>
   <body>
+{% macro grid_options(prefix, schemes) %}
+  <label class="grid-choice">
+    <span>Grid</span>
+    <select id="{{ prefix }}-grid" class="form-select form-select-sm">
+      <option value="cartesian">Cartesian</option>
+      <option value="hexagonal">Hexagonal</option>
+    </select>
+  </label>
+  <label class="grid-choice">
+    <span>Clocking</span>
+    <select id="{{ prefix }}-scheme" class="form-select form-select-sm">
+      {% for scheme, label in schemes.items() %}
+      <option value="{{ scheme }}">{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+{% endmacro %}
+
     <a class="skip-link" href="#design-workspace">Skip to the design workspace</a>
     <header class="app-header">
       <div class="header-inner">
@@ -101,6 +119,9 @@
           <span class="workflow-label" id="refine-label">Refine</span>
           <button type="button" id="optimization-button" class="btn btn-secondary" data-bs-toggle="modal" data-bs-target="#optimizationModal">
             <i class="fas fa-sliders-h" aria-hidden="true"></i> Optimize
+          </button>
+          <button type="button" id="hexagonalization-button" class="btn btn-secondary" disabled title="Transform a 2DDWave layout into a hexagonal ROW grid">
+            <i class="fas fa-draw-polygon" aria-hidden="true"></i> Hexagonalize
           </button>
           <button type="button" id="wiring-button" class="btn btn-secondary" title="Reroute the current layout to use fewer wire tiles">
             <i class="fas fa-route" aria-hidden="true"></i> Reduce wires
@@ -175,7 +196,8 @@
                 <label for="y-dimension">H <span class="visually-hidden">(Y dimension)</span></label>
                 <input type="number" id="y-dimension" name="y-dimension" class="form-control" value="10" placeholder="Height (Y)" required min="1" />
               </div>
-              <button type="submit" class="btn btn-secondary" id="resize-button">Resize</button>
+              {{ grid_options('layout', schemes) }}
+              <button type="submit" class="btn btn-secondary" id="resize-button">Apply</button>
               <button type="button" class="btn btn-icon" id="reset-layout-button" title="Reset the layout" aria-label="Reset the layout">
                 <i class="fas fa-redo-alt" aria-hidden="true"></i>
               </button>
@@ -248,11 +270,11 @@
                 </button>
               </div>
               <div class="gate-group" role="group" aria-label="Routing and editing tools">
-                <button type="button" id="bufc-button" class="btn btn-tool btn-outline-secondary" title="Place a straight crossing" aria-pressed="false">
+                <button type="button" id="bufc-button" class="btn btn-tool btn-outline-secondary" title="Place a straight crossing" aria-label="Straight crossing" aria-pressed="false">
                   <img src="{{ url_for('static', filename='gates/BUFC.svg') }}" alt="" width="25" height="25" />
                   Crossing
                 </button>
-                <button type="button" id="bufk-button" class="btn btn-tool btn-outline-secondary" title="Place a crossing with two turns" aria-pressed="false">
+                <button type="button" id="bufk-button" class="btn btn-tool btn-outline-secondary" title="Place a crossing with two turns" aria-label="Crossing with two turns" aria-pressed="false">
                   <img src="{{ url_for('static', filename='gates/BUFK.svg') }}" alt="" width="25" height="25" />
                   Crossing
                 </button>
@@ -394,6 +416,9 @@
           </div>
           <div class="modal-body">
             <form id="exact-params-form">
+              <div class="d-flex flex-wrap gap-3 mb-4">
+                {{ grid_options('exact', exact_schemes) }}
+              </div>
               <fieldset class="mb-4">
                 <legend class="form-label">Layout limits (tiles)</legend>
                 <div class="row g-3">
@@ -1296,7 +1321,7 @@
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body">
-            <p>Search for SiDB gate implementations for your 2DDWave-clocked layout instead of using the fixed Bestagon library. Repair any design-rule errors before starting.</p>
+            <p>Search for SiDB gate implementations on a Cartesian 2DDWave or hexagonal ROW layout. Repair any design-rule errors before starting.</p>
             <form id="sidb-gate-design-form">
               <div class="mb-4">
                 <label for="sidb-canvas-count" class="form-label">SiDBs in each gate's design canvas</label>
@@ -1370,7 +1395,7 @@
           <div class="modal-body quick-guide">
             <ol class="guide-steps">
               <li><h3>Start with your logic</h3><p>Write Verilog, import a <code>.v</code> file, or choose <strong>Try an example</strong>. The editor saves your code to the current session.</p></li>
-              <li><h3>Make it a layout</h3><p>Start with <strong>Orthogonal</strong>, adjust the settings in <strong>Exact</strong> or <strong>GOLD</strong>, or choose <strong>PLANE</strong> for a crossing-free layout. A pin like <code>b#P2</code> is a second copy of input <code>b</code>. You can also create a blank layout and place gates yourself.</p></li>
+              <li><h3>Make it a layout</h3><p>Start with <strong>Orthogonal</strong>, adjust the settings in <strong>Exact</strong> or <strong>GOLD</strong>, or choose <strong>PLANE</strong> for a crossing-free layout. A pin like <code>b#P2</code> is a second copy of input <code>b</code>. For manual design, choose a grid and a clocking scheme, then select <strong>Apply</strong>. <strong>Hexagonalize</strong> transforms a Cartesian 2DDWave circuit into a staggered ROW grid.</p></li>
               <li><h3>Refine, verify, export</h3><p>For 2DDWave layouts, use <strong>Reduce wires</strong> to shorten routes or <strong>Optimize</strong> to move gates too. <strong>Design rules</strong> highlights errors in red and warnings in amber. Step through flagged tiles with the arrows, then check equivalence against your Verilog. Export an <code>.fgl</code> file to reopen your work later, or choose a visualization format.</p></li>
             </ol>
             <div class="guide-note">

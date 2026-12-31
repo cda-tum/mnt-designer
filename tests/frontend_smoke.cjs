@@ -139,6 +139,7 @@ assert.equal(pending[3].url, "/reset_editor", "failed import must not discard a 
 complete(pending[3]);
 assert.equal(context.subject.valid, false);
 assert.equal(editor.getValue(), "");
+assert.equal(statuses["#editor-status"], "Ready");
 console.log("PASS: serialized saves, immediate invalidation, stale replies, confirmation, and empty-editor recovery");
 
 // Use the actual algorithm callbacks: invalid forms must stop before any request.
@@ -205,7 +206,9 @@ console.log("PASS: algorithm forms validate before submitting and preserve optio
   vm.createContext(feedback);
   vm.runInContext(source.slice(source.indexOf("  // Message area update function"), source.indexOf("  // Handle layout creation")), feedback);
   vm.runInContext('updateMessageArea("Visible failure", "danger")', feedback);
-  assert.ok(selected.includes(".modal.show .modal-status"), "feedback must include the open dialog");
+  assert.equal(selected, "#message-area");
+  vm.runInContext('updateMessageArea("Visible failure", "danger", { id: "sidbGateDesignModal" })', feedback);
+  assert.equal(selected, "#message-area, #sidbGateDesignModal .modal-status");
   assert.equal(message, "Visible failure");
   feedback.$ = Object.assign(() => ({ on(_event, callback) { callback(); } }), { ajax: dollar.ajax });
   feedback.updateMessageArea = (value) => { message = value; };
@@ -217,10 +220,10 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
 
 // Data-mapped rendering must refresh wire direction, cleared tiles, and named gates.
 {
-  const rendering = {};
+  const rendering = { currentClock: { hexagonal: false }, tilePitch: 60, hexRowHeight: Math.sqrt(3) / 2 };
   vm.createContext(rendering);
   vm.runInContext(
-    source.slice(source.indexOf("  function createTileNumberSVG("), source.indexOf("  // In handlePlaceGate function")) +
+    source.slice(source.indexOf("  function tileImage("), source.indexOf("  // In handlePlaceGate function")) +
     source.slice(source.indexOf("  function updateGateLabel("), source.indexOf("  function deleteGate(")),
     rendering,
   );
@@ -255,6 +258,13 @@ console.log("PASS: errors reach the visible dialog and preserve backend explanat
   assert.match(cfe, /M49 90 Q49 49 79 49/);
   assert.match(cfe, /rotate\(180 /);
   assert.match(cfe, /rotate\(0 /);
+  // An even-row crossing receives one vertical index offset on each diagonal.
+  rendering.currentClock.hexagonal = true;
+  Object.assign(data, { gateType: "BUFC", y: 2, routes: [[[0, -1], [1, 1]], [[1, -1], [0, 1]]] });
+  rendering.updateGateLabel(node);
+  const h = Math.sqrt(3) / 2;
+  assert.equal(data.image, image("bufc", [], [], [[[-0.5, -h], [0.5, h]], [[0.5, -h], [-0.5, h]]]));
+  rendering.currentClock.hexagonal = false;
   data.gateType = "";
   rendering.updateGateLabel(node);
   assert.equal(data.image, image(""), "cleared tiles must lose the wire image");

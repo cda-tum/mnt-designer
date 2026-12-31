@@ -26,8 +26,9 @@ $(document).ready(() => {
   let currentRule = 0;
   let valid_verilog = false;
   let layoutDimensions = { x: 0, y: 0 };
-  let currentClock;
   const tilePitch = 60;
+  const hexRowHeight = Math.sqrt(3) / 2;
+  let currentClock;
   let sparseGrid = false;
   let drawingBackground = false;
   let zoomHint = "";
@@ -58,6 +59,11 @@ $(document).ready(() => {
     $("#editor-status").text(message).attr("data-state", state);
   }
 
+  function markEditorSaved(code) {
+    valid_verilog = Boolean(code.trim());
+    setEditorStatus(valid_verilog ? "Saved" : "Ready", valid_verilog ? "saved" : "empty");
+  }
+
   function saveVerilog() {
     clearTimeout(editorSaveTimer);
     if (savingVerilog) {
@@ -77,15 +83,16 @@ $(document).ready(() => {
         // The next queued save must build on this write even if the editor changed meanwhile.
         if (data.success) sourceRevision = data.sourceRevision;
         if (revision !== editorRevision) return;
-        valid_verilog = data.success && Boolean(code.trim());
-        setEditorStatus(data.success ? "Saved" : "Check Verilog", data.success ? "saved" : "error");
-        if (!data.success) {
-          updateMessageArea("Failed to save Verilog: " + data.error, "danger");
-        }
+        if (data.success) markEditorSaved(code);
+        else setEditorStatus(data.error || "Check Verilog", "error");
       },
       error: function (jqXHR, textStatus, errorThrown) {
         if (revision !== editorRevision) return;
         valid_verilog = false;
+        if (jqXHR.status === 400 && jqXHR.responseJSON?.error) {
+          setEditorStatus(jqXHR.responseJSON.error, "error");
+          return;
+        }
         setEditorStatus("Save failed", "error");
         updateMessageArea(
           "Failed to save Verilog: " + (jqXHR.responseJSON?.error || errorThrown),
@@ -127,8 +134,7 @@ $(document).ready(() => {
     if (savedRevision) {
       sourceRevision = savedRevision;
       editorRevision += 1;
-      valid_verilog = Boolean(code.trim());
-      setEditorStatus(code.trim() ? "Saved" : "Ready", code.trim() ? "saved" : "empty");
+      markEditorSaved(code);
     } else {
       editorChanged();
     }
@@ -188,6 +194,14 @@ endmodule
             "background-height": "100%",
             "background-repeat": "no-repeat",
             "background-clip": "none",
+          },
+        },
+        {
+          selector: "node.hexagonal",
+          style: {
+            shape: "polygon",
+            "shape-polygon-points": "0 -1 1 -0.5 1 0.5 0 1 -1 0.5 -1 -0.5",
+            height: 50 / hexRowHeight,
           },
         },
         {
@@ -359,7 +373,6 @@ endmodule
     });
 
     canvasRevision = revision;
-    // **Update the form input fields with the current layout dimensions**
     $("#x-dimension").val(layoutDimensions.x);
     $("#y-dimension").val(layoutDimensions.y);
 
@@ -442,6 +455,7 @@ endmodule
     const showInWorkspace = () => document.getElementById("running-tasks").prepend(panel);
     const showInDialog = () => modal.querySelector(".modal-footer").prepend(panel);
     if (modal) {
+      $(modal).find(".modal-status").addClass("d-none").text("");
       showInDialog();
       // The submit button is disabled for this request. Keep Escape inside the dialog.
       modal.focus({ preventScroll: true });
@@ -488,16 +502,16 @@ endmodule
   }
 
   function runLayout(algorithm, label, params = {}) {
+    const modal = document.getElementById(algorithm + "Modal");
     if (editingLayout) {
-      updateMessageArea("Finish the current tile edit first.", "warning");
+      updateMessageArea("Finish the current tile edit first.", "warning", modal);
       return;
     }
-    if (algorithm !== "wiring_reduction" && algorithm !== "optimization" && !valid_verilog) {
-      updateMessageArea("Save valid Verilog before creating a layout.", "danger");
+    if (!["wiring_reduction", "optimization", "hexagonalization"].includes(algorithm) && !valid_verilog) {
+      updateMessageArea("Save valid Verilog before creating a layout.", "danger", modal);
       return;
     }
 
-    const modal = document.getElementById(algorithm + "Modal");
     const progress = beginProgress(label, modal);
     $(".workflow-panel, .workspace-grid").prop("inert", true);
     $("#apply-" + algorithm).prop("disabled", true);
@@ -509,7 +523,7 @@ endmodule
       data: JSON.stringify(params),
       success(data) {
         if (!data.success) {
-          updateMessageArea(data.error, "danger");
+          updateMessageArea(data.error, "danger", modal);
           return;
         }
         if (data.changed !== false) updateLayout(data);
@@ -518,6 +532,8 @@ endmodule
           message = data.changed
             ? `Reduced wire tiles from ${data.wiresBefore} to ${data.wiresAfter}.`
             : `No shorter routing found. Kept all ${data.wiresBefore} wire tiles.`;
+        } else if (algorithm === "hexagonalization") {
+          message = "Converted to a hexagonal grid with four-phase ROW clocking.";
         } else if (algorithm === "plane") {
           message = "PLANE created a crossing-free layout.";
           if (data.duplicateInputs) {
@@ -528,7 +544,7 @@ endmodule
         if (modal) $(modal).modal("hide");
       },
       error(xhr, _status, error) {
-        updateMessageArea(xhr.responseJSON?.error || `${label} failed: ${error}`, "danger");
+        updateMessageArea(xhr.responseJSON?.error || `${label} failed: ${error}`, "danger", modal);
       },
       complete() {
         progress.stop();
@@ -540,6 +556,7 @@ endmodule
 
   $("#ortho-button").on("click", () => runLayout("orthogonal", "Orthogonal"));
   $("#plane-button").on("click", () => runLayout("plane", "PLANE"));
+  $("#hexagonalization-button").on("click", () => runLayout("hexagonalization", "Hexagonalization"));
   $("#wiring-button").on("click", () => runLayout("wiring_reduction", "Wire reduction"));
 
   $("#gold-input-spacing").on("input", function () {
@@ -639,6 +656,8 @@ endmodule
 
     // Create a data object with parameters to be sent
     const requestData = {
+      grid: $("#exact-grid").val(),
+      scheme: $("#exact-scheme").val(),
       upper_bound_x: upper_bound_x,
       upper_bound_y: upper_bound_y,
       upper_bound_area: area === "" ? undefined : Number(area),
@@ -794,7 +813,8 @@ endmodule
       cancelPlacement();
     } else {
       $(this).addClass("active").attr("aria-pressed", "true");
-      $("#active-tool").text($(this).attr("aria-label") || $(this).text().trim() || selectedGateType.toUpperCase());
+      const label = this.getAttribute("aria-label") || this.textContent.trim();
+      $("#active-tool").text(label);
 
       if (selectedGateType === "delete") {
         updateMessageArea("Select a gate to delete.", "info");
@@ -803,10 +823,7 @@ endmodule
       } else if (selectedGateType === "move") {
         updateMessageArea("Select a gate to move, then choose an empty tile.", "info");
       } else {
-        updateMessageArea(
-          `Selected ${selectedGateType.toUpperCase()} gate. Click on a tile to place.`,
-          "info",
-        );
+        updateMessageArea(`${label} selected. Choose an empty tile.`, "info");
       }
     }
   });
@@ -831,165 +848,89 @@ endmodule
   }
 
   // Message area update function
-  function updateMessageArea(message, type = "info") {
-    $("#message-area, .modal.show .modal-status")
+  function updateMessageArea(message, type = "info", modal = null) {
+    $(modal ? "#message-area, #" + modal.id + " .modal-status" : "#message-area")
       .removeClass("d-none alert-info alert-success alert-warning alert-danger alert-secondary")
       .addClass(`alert alert-${type}`)
       .text(message);
   }
 
-  $(".modal").on("show.bs.modal", function () {
+  // Keep results that arrive after a dialog closes available when it reopens.
+  $(".modal").on("hide.bs.modal", function () {
     $(this).find(".modal-status").addClass("d-none").text("");
   });
 
-  // Handle layout creation with bounding box check
-  $("#layout-form").on("submit", function (event) {
-    event.preventDefault();
+  // Handle layout creation and editing through the same revision-checked request.
+  for (const prefix of ["layout", "exact"]) {
+    const scheme = document.getElementById(prefix + "-scheme");
+    const cartesian = Array.from(scheme.options);
+    $("#" + prefix + "-grid").on("change", function () {
+      const hex = this.value === "hexagonal";
+      scheme.replaceChildren(...(hex ? [new Option("ROW", "ROW")] : cartesian));
+      scheme.value = hex ? "ROW" : "2DDWAVE";
+      scheme.disabled = hex;
+    });
+  }
 
-    const xDimension = parseInt($("#x-dimension").val());
-    const yDimension = parseInt($("#y-dimension").val());
+  function syncGridControls(clocking) {
+    currentClock = clocking;
+    const hex = clocking.hexagonal;
+    $("#layout-grid").val(hex ? "hexagonal" : "cartesian").trigger("change");
+    const scheme = document.getElementById("layout-scheme");
+    if (!clocking.scheme) scheme.add(new Option(clocking.name, ""));
+    scheme.value = clocking.scheme || "";
+    const wave = !hex && clocking.name === "2DDWAVE";
+    $("#optimization-button, #wiring-button, #hexagonalization-button").prop("disabled", !wave);
+    $("#refine-label").text(wave ? "Refine" : "Refine · Requires 2DDWave");
+    $("#export-fgl-layout-button, #export-dot-layout-button").prop("disabled", false);
+    $("#export-qca-layout-button, #export-mol-qca-layout-button, #export-qcadesigner-button").prop("disabled", hex);
+    $("#export-sidb-layout-button, #export-siqad-button, #sidb-gate-design-button").prop("disabled", !hex && !wave);
+  }
 
-    // Frontend validation to ensure positive integers
-    if (
-      isNaN(xDimension) ||
-      isNaN(yDimension) ||
-      xDimension <= 0 ||
-      yDimension <= 0
-    ) {
-      updateMessageArea(
-        "Please enter valid positive integers for dimensions.",
-        "warning",
-      );
+  function applyGrid(reset) {
+    if (editingLayout || !document.getElementById("layout-form").reportValidity()) return;
+    const grid = $("#layout-grid").val();
+    const scheme = $("#layout-scheme").val();
+    const occupied = cy.nodes("[?hasGate]").length > 0;
+    const changing = currentClock && scheme && currentClock.scheme !== scheme;
+    if (reset) {
+      if (currentClock && !confirm("Clear the layout and its clock settings and start a blank grid?")) return;
+    } else if (occupied && currentClock?.hexagonal !== (grid === "hexagonal")) {
+      updateMessageArea("Use Hexagonalize to transform a 2DDWave circuit, or reset to start a blank grid.", "warning");
+      return;
+    } else if (changing && (occupied || !currentClock.scheme) && !confirm("Replace the clock phases? Existing wires stay in place and may violate design rules.")) {
+      syncGridControls(currentClock);
       return;
     }
-
-    // Disable the resize button to prevent multiple submissions
-    $("#resize-button").prop("disabled", true);
-
-    // First, fetch the current bounding box from the backend
+    const settings = { x: Number($("#x-dimension").val()), y: Number($("#y-dimension").val()), grid };
+    if (scheme) settings.scheme = scheme;
+    $(".workflow-panel, .workspace-grid").prop("inert", true);
     $.ajax({
-      url: "/get_bounding_box",
-      type: "GET",
-      dataType: "json",
-      success: function (data) {
-        if (data.success) {
-          const currentMaxX = data.max_x + 1;
-          const currentMaxY = data.max_y + 1;
-
-          // Check if new dimensions are sufficient to accommodate existing gates
-          if (xDimension >= currentMaxX && yDimension >= currentMaxY) {
-            // Proceed to resize the layout
-            $.ajax({
-              url: "/create_layout",
-              type: "POST",
-              contentType: "application/json",
-              data: JSON.stringify({ x: xDimension, y: yDimension }),
-              success: function (data) {
-                if (data.success) {
-                  cancelPlacement(false);
-                  cy.batch(() => createGridNodes(xDimension, yDimension, data.clocking));
-                  canvasRevision = data.revision;
-                  cy.fit(cy.elements(), 32);
-                  updateMessageArea(
-                    "Layout resized successfully. Existing gates are preserved.",
-                    "success",
-                  );
-
-                  // Optionally, update form inputs to reflect the new dimensions
-                  $("#x-dimension").val(xDimension);
-                  $("#y-dimension").val(yDimension);
-                } else {
-                  updateMessageArea(
-                    "Failed to resize layout: " + data.error,
-                    "danger",
-                  );
-                }
-              },
-              error: function (jqXHR, textStatus, errorThrown) {
-                updateMessageArea(
-                  jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
-                  "danger",
-                );
-              },
-              complete: function () {
-                // Re-enable the resize button after the request completes
-                $("#resize-button").prop("disabled", false);
-              },
-            });
-          } else {
-            // New dimensions are smaller than existing gates
-            updateMessageArea(
-              `Cannot resize layout to (${xDimension}, ${yDimension}) because existing gates are placed up to (${currentMaxX}, ${currentMaxY}). Please remove some gates or choose larger dimensions.`,
-              "danger",
-            );
-            // Re-enable the resize button since the operation is blocked
-            $("#resize-button").prop("disabled", false);
-          }
-        } else {
-          // Handle the case where data.success is false (application-level failure)
-          updateMessageArea(
-            "Failed to fetch bounding box: " + data.error,
-            "danger",
-          );
-          // Re-enable the resize button
-          $("#resize-button").prop("disabled", false);
-        }
-      },
-      error: function (jqXHR, textStatus, errorThrown) {
-        updateMessageArea(
-          "Error fetching current layout: " + errorThrown,
-          "danger",
-        );
-        // Re-enable the resize button in case of error
-        $("#resize-button").prop("disabled", false);
-      },
-    });
-  });
-
-  // Handle Reset Layout
-  $("#reset-layout-button").on("click", function () {
-    // Confirm the reset action with the user
-    if (
-      !confirm(
-        "Are you sure you want to reset the layout? This will remove all gates and connections.",
-      )
-    ) {
-      return; // Exit if the user cancels
-    }
-
-    // Disable the reset button to prevent multiple clicks
-    $("#reset-layout-button").prop("disabled", true);
-
-    // Show a loading message or spinner if desired
-    updateMessageArea("Resetting layout...", "info");
-
-    // Send a POST request to the /reset endpoint with current dimensions
-    $.ajax({
-      url: "/reset_layout",
+      url: reset ? "/reset_layout" : "/create_layout",
       type: "POST",
       contentType: "application/json",
-      data: JSON.stringify({ x: layoutDimensions.x, y: layoutDimensions.y }),
-      success: function (data) {
-        if (data.success) {
-          updateLayout({ layoutDimensions, gates: [], revision: data.revision, clocking: data.clocking });
-
-          updateMessageArea("Layout has been reset successfully.", "success");
+      data: JSON.stringify(settings),
+      success(data) {
+        if (!data.success) return updateMessageArea(data.error, "danger");
+        if (data.revision === canvasRevision) return updateMessageArea("Grid unchanged.", "info");
+        updateLayout(data);
+        if (!reset && changing && occupied) {
+          updateMessageArea("Clocking changed. Checking existing connections…", "info");
+          $("#check-rules-button").trigger("click");
         } else {
-          updateMessageArea("Failed to reset layout: " + data.error, "danger");
+          updateMessageArea(reset ? "Layout reset." : "Grid updated.", "success");
         }
       },
-      error: function (jqXHR, textStatus, errorThrown) {
-        updateMessageArea(
-          jqXHR.responseJSON?.error || "Error communicating with the server: " + errorThrown,
-          "danger",
-        );
-      },
-      complete: function () {
-        // Re-enable the reset button after the request completes
-        $("#reset-layout-button").prop("disabled", false);
-      },
+      error(xhr) { updateMessageArea(xhr.responseJSON?.error || "Could not update the grid.", "danger"); },
+      complete() { $(".workflow-panel, .workspace-grid").prop("inert", false); },
     });
+  }
+
+  $("#layout-form").on("submit", (event) => {
+    event.preventDefault();
+    applyGrid(false);
   });
+  $("#reset-layout-button").on("click", () => applyGrid(true));
 
   // Handle Reset Editor
   $("#reset-editor-button").on("click", function () {
@@ -1005,33 +946,25 @@ endmodule
 
     replaceEditorCode("");
     editor.focus();
-    updateMessageArea("Editor cleared. Saving the empty editor…", "info");
+    updateMessageArea("Editor cleared.", "info");
   });
 
   function createGridNodes(newX, newY, clocking, gates) {
-    currentClock = clocking;
+    syncGridControls(clocking);
     const { name, count } = clocking;
-    const canRefine = name === "2DDWAVE";
-    $("#optimization-button, #wiring-button").prop("disabled", !canRefine);
-    $("#refine-label").text(canRefine ? "Refine" : "Refine · Requires 2DDWave");
     const legend = document.querySelector(".clock-legend");
     legend.querySelector(".legend-label").textContent = name === "2DDWAVE" ? "2DDWave" : name;
     document.querySelectorAll(".clock-legend").forEach((key) => {
       key.querySelectorAll(".clock-phase").forEach((el, i) => el.classList.toggle("d-none", i >= count));
     });
 
-    // Resize keeps the occupied tiles and edges on the canvas.
-    if (!gates) {
-      cy.remove(cy.nodes("[!hasGate]"));
-      cy.nodes(".corner").removeClass("corner");
-    }
     layoutDimensions = { x: newX, y: newY };
-    emptyImages = Array.from({ length: count }, (_, i) => `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(i + 1))}`);
+    emptyImages = Array.from({ length: count }, (_, i) => tileImage(i + 1));
     zoomHint = "";
     sparseGrid = newX * newY > 10_000;
     if (sparseGrid) {
       // Occupied tiles always exist, even offscreen. Corners give Fit the full extent.
-      if (gates) cy.add(gates.map(({ x, y }) => gridNode(x, y)));
+      cy.add(gates.map(({ x, y }) => gridNode(x, y)));
       for (const [x, y] of [[0, 0], [newX - 1, newY - 1]]) {
         ensureTile(x, y).addClass("corner");
       }
@@ -1042,7 +975,7 @@ endmodule
   }
 
   function gridNode(x, y) {
-    const { rows } = currentClock;
+    const { hexagonal, rows } = currentClock;
     const row = rows[y % rows.length];
     const tileNumber = row[x % row.length];
     const color = tileColors[tileNumber];
@@ -1051,7 +984,11 @@ endmodule
         id: `node-${x}-${y}`, x, y, tileNumber, color, backgroundColor: color,
         image: emptyImages[tileNumber - 1], label: "", gateType: "", hasGate: false,
       },
-      position: { x: tilePitch * x, y: tilePitch * y },
+      position: {
+        x: tilePitch * (x + (hexagonal && y % 2 === 0 ? 0.5 : 0)),
+        y: tilePitch * y * (hexagonal ? hexRowHeight : 1),
+      },
+      classes: hexagonal ? "hexagonal" : "",
       locked: true,
     };
   }
@@ -1065,7 +1002,7 @@ endmodule
     const tiles = [];
     for (let y = top; y < bottom; y++) {
       for (let x = left; x < right; x++) {
-        if (!cy.hasElementWithId(`node-${x}-${y}`)) tiles.push(gridNode(x, y));
+        if (!sparseGrid || !cy.hasElementWithId(`node-${x}-${y}`)) tiles.push(gridNode(x, y));
       }
     }
     if (tiles.length) cy.add(tiles);
@@ -1074,10 +1011,11 @@ endmodule
   function refreshEmptyTiles() {
     // At overview scale even a sparse FGL may cover millions of empty tiles.
     const { x1, y1, x2, y2 } = cy.extent();
+    const pitchY = tilePitch * (currentClock.hexagonal ? hexRowHeight : 1);
     const left = Math.max(0, Math.floor(x1 / tilePitch) - 1);
-    const top = Math.max(0, Math.floor(y1 / tilePitch) - 1);
+    const top = Math.max(0, Math.floor(y1 / pitchY) - 1);
     const right = Math.min(layoutDimensions.x, Math.ceil(x2 / tilePitch) + 1);
-    const bottom = Math.min(layoutDimensions.y, Math.ceil(y2 / tilePitch) + 1);
+    const bottom = Math.min(layoutDimensions.y, Math.ceil(y2 / pitchY) + 1);
     const detailed = (right - left) * (bottom - top) <= 2000;
     drawingBackground = true;
     try {
@@ -1099,6 +1037,11 @@ endmodule
     }
   }
 
+  function tileImage(number, gateType, inputs, outputs, routes) {
+    const svg = createTileNumberSVG(number, gateType, inputs, outputs, routes);
+    return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  }
+
   function createTileNumberSVG(number, gateType, inputs = [], outputs = [], routes = []) {
     const textColor = gateType || number <= 2 ? "#000000" : "#ffffff";
 
@@ -1108,7 +1051,7 @@ endmodule
         <svg width="50px" height="50px" viewBox="0 0 98 98">
           ${content}
         </svg>
-        <text x="45" y="45" text-anchor="end" alignment-baseline="baseline" font-size="10" fill="${textColor}">
+        <text x="${currentClock.hexagonal ? 28 : 45}" y="45" text-anchor="end" alignment-baseline="baseline" font-size="10" fill="${textColor}">
           ${number}
         </text>
       </svg>
@@ -1169,6 +1112,7 @@ endmodule
 
   // Handle gate placement
   function handleGatePlacement(node) {
+    const singleInput = ["buf", "inv", "po"].includes(selectedGateType);
     if (!selectedNode) {
       selectedNode = node;
       if (selectedNode.data("hasGate")) {
@@ -1176,35 +1120,15 @@ endmodule
         selectedNode = null;
         return;
       }
-      if (["buf", "inv", "po"].includes(selectedGateType)) {
-        updateMessageArea(
-          `Selected node (${node.data("x")},${node.data(
-            "y",
-          )}) to place ${selectedGateType.toUpperCase()} gate. Now select an adjacent incoming signal node.`,
-          "info",
-        );
-      } else if (
-        ["and", "or", "nor", "xor", "xnor", "bufc", "bufk"].includes(
-          selectedGateType,
-        )
-      ) {
-        updateMessageArea(
-          `Selected node (${node.data("x")},${node.data(
-            "y",
-          )}) to place ${selectedGateType.toUpperCase()} gate. Now select the first adjacent incoming signal node.`,
-          "info",
-        );
-      }
+      const input = singleInput ? "an adjacent input" : "the first adjacent input";
+      updateMessageArea(
+        `${$("#active-tool").text()} at (${node.data("x")}, ${node.data("y")}). Select ${input}.`,
+        "info",
+      );
+    } else if (singleInput) {
+      handleSingleInputGatePlacement(node);
     } else {
-      if (["buf", "inv", "po"].includes(selectedGateType)) {
-        handleSingleInputGatePlacement(node);
-      } else if (
-        ["and", "or", "nor", "xor", "xnor", "bufc", "bufk"].includes(
-          selectedGateType,
-        )
-      ) {
-        handleDualInputGatePlacement(node);
-      }
+      handleDualInputGatePlacement(node);
     }
   }
 
@@ -1214,9 +1138,9 @@ endmodule
       updateMessageArea("The incoming signal node must have a gate.", "danger");
       return;
     }
-    if (!areNodesAdjacentCardinal(selectedNode, node)) {
+    if (!areNodesAdjacent(selectedNode, node)) {
       updateMessageArea(
-        "Please select an adjacent node (left, right, top, bottom) as the incoming signal.",
+        "Select a neighboring tile as the incoming signal.",
         "danger",
       );
       return;
@@ -1284,10 +1208,7 @@ endmodule
         updateGateLabel(selectedNode);
         updateGateLabel(selectedSourceNode);
 
-        updateMessageArea(
-          `${selectedGateType.toUpperCase()} gate placed successfully.`,
-          "success",
-        );
+        updateMessageArea(`${$("#active-tool").text()} placed.`, "success");
 
         selectedNode = null;
         selectedSourceNode = null;
@@ -1326,9 +1247,9 @@ endmodule
       return;
     }
 
-    if (!areNodesAdjacentCardinal(selectedNode, node)) {
+    if (!areNodesAdjacent(selectedNode, node)) {
       updateMessageArea(
-        "Please select an adjacent node (left, right, top, bottom) as the incoming signal.",
+        "Select a neighboring tile as the incoming signal.",
         "danger",
       );
       return;
@@ -1419,10 +1340,7 @@ endmodule
         updateGateLabel(selectedSourceNode);
         updateGateLabel(selectedSourceNode2);
 
-        updateMessageArea(
-          `${selectedGateType.toUpperCase()} gate placed successfully.`,
-          "success",
-        );
+        updateMessageArea(`${$("#active-tool").text()} placed.`, "success");
 
         selectedNode = null;
         selectedSourceNode = null;
@@ -1438,25 +1356,16 @@ endmodule
       });
   }
 
-  // Check if nodes are adjacent in cardinal directions (no diagonals)
-  function areNodesAdjacentCardinal(nodeA, nodeB) {
-    const x1 = nodeA.data("x");
-    const y1 = nodeA.data("y");
-    const x2 = nodeB.data("x");
-    const y2 = nodeB.data("y");
-
-    const dx = x1 - x2;
-    const dy = y1 - y2;
-
-    // Check for adjacency in cardinal directions
-    return (Math.abs(dx) === 1 && dy === 0) || (dx === 0 && Math.abs(dy) === 1);
+  function areNodesAdjacent(nodeA, nodeB) {
+    // Every neighbor is one pitch away on both the square and staggered grids.
+    const a = nodeA.position(), b = nodeB.position();
+    return Math.abs(Math.hypot(a.x - b.x, a.y - b.y) - tilePitch) < 0.001;
   }
 
   function isValidTileTransition(sourceNode, targetNode) {
     return targetNode.data("tileNumber") === sourceNode.data("tileNumber") % currentClock.count + 1;
   }
 
-  // Modified placeGate function to return a Promise
   function placeGate(x, y, gateType, params) {
     return new Promise((resolve, reject) => {
       editingLayout = true;
@@ -1573,29 +1482,22 @@ endmodule
         const incoming = edge.data("target") === node.id();
         const neighbor = cy.getElementById(edge.data(incoming ? "source" : "target")).position();
         const directions = incoming ? inputs : outputs;
-        directions.push([Math.sign(neighbor.x - here.x), Math.sign(neighbor.y - here.y)]);
+        directions.push([(neighbor.x - here.x) / tilePitch, (neighbor.y - here.y) / tilePitch]);
       });
     }
-    node.data({
-      backgroundColor: gateColor,
-      image: `data:image/svg+xml;utf8,${encodeURIComponent(createTileNumberSVG(tileNumber, gateType, inputs, outputs, node.data("routes")))}`,
-    });
+    let routes = node.data("routes");
+    if (currentClock.hexagonal && routes?.length) {
+      // Backend directions use grid indices. Even rows are shifted half a tile right.
+      const offset = node.data("y") % 2 === 0 ? -0.5 : 0.5;
+      routes = routes.map((pair) => pair.map(([dx, dy]) => [dx + (dy ? offset : 0), dy * hexRowHeight]));
+    }
+    node.data({ backgroundColor: gateColor, image: tileImage(tileNumber, gateType, inputs, outputs, routes) });
   }
 
   function deleteGate(node) {
-    const gateType = node.data("gateType").toLowerCase(); // Assuming labels are in uppercase like 'PI'
-
-    // Check if the gate is a PI
-    if (gateType === "pi") {
-      updateMessageArea("Cannot delete PI gates (Delete them in the verilog file instead).", "danger");
-      return; // Exit the function to prevent deletion
-    }
-
-    // Check if the gate is a P=
-    if (gateType === "po") {
-      updateMessageArea("Cannot delete PO gates (Delete them in the verilog file instead).", "danger");
-      return; // Exit the function to prevent deletion
-    }
+    const type = node.data("gateType").toLowerCase();
+    if (["pi", "po"].includes(type) && node.data("label") !== type.toUpperCase()
+        && !confirm("Remove this named pin from the layout? The Verilog will stay unchanged.")) return;
 
     const x = node.data("x");
     const y = node.data("y");
@@ -1676,7 +1578,7 @@ endmodule
         updateMessageArea("Cannot connect a gate to itself.", "danger");
         return;
       }
-      if (!areNodesAdjacentCardinal(selectedSourceNode, node)) {
+      if (!areNodesAdjacent(selectedSourceNode, node)) {
         find_path = true;
       } else if (!isValidTileTransition(selectedSourceNode, node)) {
         updateMessageArea("Choose a target in the next clock phase.", "danger");
@@ -1745,7 +1647,7 @@ endmodule
       success: (data) => {
         if (data.success) {
           const path = data.path;
-          // Routing can traverse empty tiles outside the current viewport.
+          // A route may cross empty tiles outside the current viewport.
           if (sparseGrid) path.forEach(([x, y]) => ensureTile(x, y));
           for (let i = 0; i < path.length - 1; i++) {
             const sourceId = `node-${path[i][0]}-${path[i][1]}`;
@@ -2090,6 +1992,7 @@ endmodule
   };
   $(Object.keys(exportFormats).map((id) => `#${id}`).join(",")).on("click", async function () {
     const [route, filename] = exportFormats[this.id];
+    const clock = currentClock;
     this.disabled = true;
     try {
       await downloadLayout(route, filename);
@@ -2097,7 +2000,8 @@ endmodule
     } catch (error) {
       updateMessageArea("Could not export layout: " + error.message, "danger");
     } finally {
-      this.disabled = false;
+      // A replacement grid already set which exports are available.
+      if (currentClock === clock) this.disabled = false;
     }
   });
 
@@ -2123,17 +2027,17 @@ endmodule
     const controls = this.querySelectorAll("input, select");
     button.disabled = true;
     controls.forEach((control) => { control.disabled = true; });
-    const progress = beginProgress("SiDB gate design", document.getElementById("sidbGateDesignModal"));
-    $("#sidbGateDesignModal .modal-status").addClass("d-none");
+    const modal = document.getElementById("sidbGateDesignModal");
+    const progress = beginProgress("SiDB gate design", modal);
     try {
       await downloadLayout("/design_sidb_layout", filename, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken, "X-Progress-ID": progress.id },
         body: JSON.stringify(params),
       });
-      updateMessageArea(`Downloading ${filename}. The layout on the canvas is unchanged.`, "success");
+      updateMessageArea(`Downloading ${filename}. The layout on the canvas is unchanged.`, "success", modal);
     } catch (error) {
-      updateMessageArea("Could not design SiDB gates: " + error.message, "danger");
+      updateMessageArea("Could not design SiDB gates: " + error.message, "danger", modal);
     } finally {
       button.disabled = false;
       controls.forEach((control) => { control.disabled = false; });
@@ -2247,14 +2151,6 @@ endmodule
 
   function placeGateLocally({ x, y, type: gateType, name, routes }) {
     const node = cy.getElementById(`node-${x}-${y}`);
-    if (routes) node.data("routes", routes);
-    if (gateType === "pi" || gateType === "po") {
-      node.data("label", name || gateType.toUpperCase());
-    }
-    else {
-      node.data("label", `${gateType.toUpperCase()}`);
-    }
-    node.data("gateType", `${gateType.toUpperCase()}`);
-    node.data("hasGate", true);
+    node.data({ label: name || gateType.toUpperCase(), gateType: gateType.toUpperCase(), hasGate: true, routes });
   }
 });

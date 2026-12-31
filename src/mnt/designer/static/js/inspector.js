@@ -30,6 +30,7 @@ function setupLayoutInspector(downloadLayout, canvasRevision) {
 
   function showReport(report) {
     rows(find("#layout-counts"), {
+      Grid: report.hexagonal ? "Hexagonal" : "Cartesian",
       Dimensions: report.width + " × " + report.height,
       Clocking: report.clocking === "2DDWAVE" ? "2DDWave" : report.clocking,
       "Inputs / outputs": report.inputs + " / " + report.outputs,
@@ -158,8 +159,13 @@ function setupLayoutInspector(downloadLayout, canvasRevision) {
         message.textContent = "Resolve design rule errors before previewing or exporting cells.";
         return;
       }
-      for (const button of picker) button.disabled = false;
-      preview(find('[aria-pressed="true"]').dataset.technology);
+      for (const button of picker) {
+        button.disabled = button.dataset.technology === "sidb"
+          ? !report.hexagonal && report.clocking !== "2DDWAVE"
+          : report.hexagonal;
+      }
+      const selected = find('[data-technology][aria-pressed="true"]:enabled') || find("[data-technology]:enabled");
+      preview(selected.dataset.technology);
     } catch (error) {
       if (!signal.aborted) message.textContent = error.message;
     }
