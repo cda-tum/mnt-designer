@@ -236,7 +236,7 @@ kbd { color: #515a68; background: #f0f2f6; border: 1px solid #dde2ea; border-rad
   #editor-container { flex: none; height: 260px; min-height: 260px; }
   .canvas-stage, #cy { min-height: 440px; }
   .workflow-group + .workflow-group { padding-left: 0; border-left: 0; }
-  .workflow-label { width: 70px; }
+  .workflow-label { min-width: 70px; }
   .workspace-tag { display: none; }
 }
 @media (max-width: 575px) {

@@ -813,7 +813,8 @@ endmodule
       cancelPlacement();
     } else {
       $(this).addClass("active").attr("aria-pressed", "true");
-      $("#active-tool").text($(this).attr("aria-label") || $(this).text().trim() || selectedGateType.toUpperCase());
+      const label = this.getAttribute("aria-label") || this.textContent.trim();
+      $("#active-tool").text(label);
 
       if (selectedGateType === "delete") {
         updateMessageArea("Select a gate to delete.", "info");
@@ -822,10 +823,7 @@ endmodule
       } else if (selectedGateType === "move") {
         updateMessageArea("Select a gate to move, then choose an empty tile.", "info");
       } else {
-        updateMessageArea(
-          `Selected ${selectedGateType.toUpperCase()} gate. Click on a tile to place.`,
-          "info",
-        );
+        updateMessageArea(`${label} selected. Choose an empty tile.`, "info");
       }
     }
   });
@@ -1114,6 +1112,7 @@ endmodule
 
   // Handle gate placement
   function handleGatePlacement(node) {
+    const singleInput = ["buf", "inv", "po"].includes(selectedGateType);
     if (!selectedNode) {
       selectedNode = node;
       if (selectedNode.data("hasGate")) {
@@ -1121,35 +1120,15 @@ endmodule
         selectedNode = null;
         return;
       }
-      if (["buf", "inv", "po"].includes(selectedGateType)) {
-        updateMessageArea(
-          `Selected node (${node.data("x")},${node.data(
-            "y",
-          )}) to place ${selectedGateType.toUpperCase()} gate. Now select an adjacent incoming signal node.`,
-          "info",
-        );
-      } else if (
-        ["and", "or", "nor", "xor", "xnor", "bufc", "bufk"].includes(
-          selectedGateType,
-        )
-      ) {
-        updateMessageArea(
-          `Selected node (${node.data("x")},${node.data(
-            "y",
-          )}) to place ${selectedGateType.toUpperCase()} gate. Now select the first adjacent incoming signal node.`,
-          "info",
-        );
-      }
+      const input = singleInput ? "an adjacent input" : "the first adjacent input";
+      updateMessageArea(
+        `${$("#active-tool").text()} at (${node.data("x")}, ${node.data("y")}). Select ${input}.`,
+        "info",
+      );
+    } else if (singleInput) {
+      handleSingleInputGatePlacement(node);
     } else {
-      if (["buf", "inv", "po"].includes(selectedGateType)) {
-        handleSingleInputGatePlacement(node);
-      } else if (
-        ["and", "or", "nor", "xor", "xnor", "bufc", "bufk"].includes(
-          selectedGateType,
-        )
-      ) {
-        handleDualInputGatePlacement(node);
-      }
+      handleDualInputGatePlacement(node);
     }
   }
 
@@ -1229,10 +1208,7 @@ endmodule
         updateGateLabel(selectedNode);
         updateGateLabel(selectedSourceNode);
 
-        updateMessageArea(
-          `${selectedGateType.toUpperCase()} gate placed successfully.`,
-          "success",
-        );
+        updateMessageArea(`${$("#active-tool").text()} placed.`, "success");
 
         selectedNode = null;
         selectedSourceNode = null;
@@ -1364,10 +1340,7 @@ endmodule
         updateGateLabel(selectedSourceNode);
         updateGateLabel(selectedSourceNode2);
 
-        updateMessageArea(
-          `${selectedGateType.toUpperCase()} gate placed successfully.`,
-          "success",
-        );
+        updateMessageArea(`${$("#active-tool").text()} placed.`, "success");
 
         selectedNode = null;
         selectedSourceNode = null;
