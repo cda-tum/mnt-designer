@@ -13,7 +13,7 @@ from mnt.designer import app as designer
 
 @pytest.fixture
 def live_url(monkeypatch):
-    for name in ("layouts", "networks", "verilogs"):
+    for name in ("layouts", "sources"):
         monkeypatch.setattr(designer, name, {})
     server = make_server("127.0.0.1", 0, designer.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

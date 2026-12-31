@@ -93,14 +93,17 @@
           <button type="button" id="gold-button" class="btn btn-secondary" data-bs-toggle="modal" data-bs-target="#goldModal">
             <i class="far fa-gem" aria-hidden="true"></i> GOLD
           </button>
-          <button type="button" id="iosdn-button" class="btn btn-quiet" disabled title="IO SDN is not available in this version." aria-label="IO SDN, not available in this version">
-            <i class="fas fa-stream" aria-hidden="true"></i> IO SDN
+          <button type="button" id="plane-button" class="btn btn-secondary" title="Synthesize a crossing-free layout. PLANE may duplicate input pins.">
+            <i class="fas fa-layer-group" aria-hidden="true"></i> PLANE
           </button>
         </div>
         <div class="workflow-group">
           <span class="workflow-label">Refine</span>
           <button type="button" id="optimization-button" class="btn btn-secondary" data-bs-toggle="modal" data-bs-target="#optimizationModal">
             <i class="fas fa-sliders-h" aria-hidden="true"></i> Optimize
+          </button>
+          <button type="button" id="wiring-button" class="btn btn-secondary" title="Reroute the current layout to use fewer wire tiles">
+            <i class="fas fa-route" aria-hidden="true"></i> Reduce wires
           </button>
         </div>
         <div class="workflow-group">
@@ -113,6 +116,14 @@
           </button>
         </div>
       </section>
+
+      <template id="progress-template">
+        <div class="design-progress">
+          <div class="progress-label"><strong></strong><span></span><time></time></div>
+          <progress></progress>
+        </div>
+      </template>
+      <div id="running-tasks"></div>
 
       <div class="workspace-grid">
         <section class="editor-panel" aria-labelledby="editor-heading">
@@ -294,6 +305,19 @@
             </div>
           </div>
 
+          <div id="rule-navigator" hidden>
+            <div class="rule-detail" role="status" aria-atomic="true">
+              <strong id="rule-location"></strong>
+              <span id="rule-description"></span>
+            </div>
+            <div class="rule-controls" role="group" aria-label="Flagged tiles">
+              <button type="button" id="previous-rule" class="btn btn-icon" title="Previous flagged tile" aria-label="Previous flagged tile"><i class="fas fa-chevron-left" aria-hidden="true"></i></button>
+              <span id="rule-position"></span>
+              <button type="button" id="next-rule" class="btn btn-icon" title="Next flagged tile" aria-label="Next flagged tile"><i class="fas fa-chevron-right" aria-hidden="true"></i></button>
+              <button type="button" class="btn-close close-violations" aria-label="Clear design rule highlights"></button>
+            </div>
+          </div>
+
           <footer class="canvas-footer">
             <div class="clock-legend" aria-label="Four clock phases">
               <span class="legend-label">Clock phases</span>
@@ -322,7 +346,7 @@
       <div id="violations-area" class="alert alert-warning fade show d-none" role="alert">
         <button type="button" class="btn-close close-violations" aria-label="Close design rule results"></button>
         <h5>Design rule violations</h5>
-        <ul id="violations-list"></ul>
+        <pre id="violations-list"></pre>
       </div>
       <div id="equivalence-area" class="alert alert-warning alert-dismissible fade show d-none" role="alert">
         <button type="button" class="btn-close close-equivalence" aria-label="Close equivalence results"></button>
@@ -1301,9 +1325,6 @@
             <p class="small text-muted">Uses a snapshot of your layout when started; you can keep editing. A timed-out search returns no partial circuit. Designer allows five extra seconds for worker startup and export before stopping the process. Closing this dialog does not cancel the search.</p>
           </div>
           <div class="modal-footer">
-            <div id="sidb-design-running" class="w-100 d-none" role="status">
-              <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Designing gates… The download will start when ready.
-            </div>
             <div class="modal-status alert w-100 d-none" role="alert"></div>
             <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
             <button type="submit" form="sidb-gate-design-form" id="run-sidb-gate-design" class="btn btn-primary">Design &amp; download</button>
@@ -1322,8 +1343,8 @@
           <div class="modal-body quick-guide">
             <ol class="guide-steps">
               <li><h3>Start with your logic</h3><p>Write Verilog, import a <code>.v</code> file, or choose <strong>Try an example</strong>. The editor saves your code to the current session.</p></li>
-              <li><h3>Make it a layout</h3><p>Choose <strong>Orthogonal</strong> for a first layout, or explore the parameters in <strong>Exact</strong> and <strong>GOLD</strong>. You can also create a blank layout and place gates yourself.</p></li>
-              <li><h3>Refine, verify, export</h3><p>Optimize the placement, check design rules, and compare the circuit with your Verilog. Export an <code>.fgl</code> file to reopen your work later, or choose a visualization format.</p></li>
+              <li><h3>Make it a layout</h3><p>Start with <strong>Orthogonal</strong>, adjust the settings in <strong>Exact</strong> or <strong>GOLD</strong>, or choose <strong>PLANE</strong> for a crossing-free layout. A pin like <code>b#P2</code> is a second copy of input <code>b</code>. You can also create a blank layout and place gates yourself.</p></li>
+              <li><h3>Refine, verify, export</h3><p>Use <strong>Reduce wires</strong> to shorten routes or <strong>Optimize</strong> to move gates too. <strong>Design rules</strong> highlights errors in red and warnings in amber. Step through flagged tiles with the arrows, then check equivalence against your Verilog. Export an <code>.fgl</code> file to reopen your work later, or choose a visualization format.</p></li>
             </ol>
             <div class="guide-note">
               <h3>Find your way around</h3>

@@ -1,9 +1,15 @@
 """Run native SiDB gate design on a layout snapshot with a hard time limit."""
 
 import argparse
+import json
 import subprocess
 import sys
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from mnt.pyfiction.layouts import cartesian_gate_layout
 from mnt.pyfiction.layouts.io import read_fgl_layout, write_fgl_layout
@@ -46,6 +52,8 @@ def write_layout(
     mu_minus: float,
     base: int,
     timeout: int = MAX_TIMEOUT_MS,
+    *,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> None:
     """Export a snapshot and isolate the native search in a killable process."""
     source = Path(filename).with_name("input.fgl")
@@ -53,25 +61,54 @@ def write_layout(
     snapshot = layout.clone()
     _validate_layout(snapshot)
     write_fgl_layout(snapshot, str(source))
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "mnt.designer.sidb_design",
-            str(source),
-            filename,
-            str(count),
-            mode,
-            f"--epsilon-r={epsilon_r}",
-            f"--lambda-tf={lambda_tf}",
-            f"--mu-minus={mu_minus}",
-            f"--base={base}",
-            f"--timeout={timeout}",
-        ],
-        check=True,
-        timeout=timeout / 1000 + TIMEOUT_GRACE_SECONDS,
-        capture_output=True,
-    )
+    command = [
+        sys.executable,
+        "-m",
+        "mnt.designer.sidb_design",
+        str(source),
+        filename,
+        str(count),
+        mode,
+        f"--epsilon-r={epsilon_r}",
+        f"--lambda-tf={lambda_tf}",
+        f"--mu-minus={mu_minus}",
+        f"--base={base}",
+        f"--timeout={timeout}",
+    ]
+
+    def run_worker() -> None:
+        subprocess.run(
+            command,
+            check=True,
+            timeout=timeout / 1000 + TIMEOUT_GRACE_SECONDS,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    if on_progress is None:
+        run_worker()
+        return
+
+    # Keep the subprocess watchdog independent of the callback. Sample only the
+    # latest native update, since counts restart for each gate and search stage.
+    with TemporaryDirectory(prefix="mnt-progress-") as directory, ThreadPoolExecutor(max_workers=1) as pool:
+        progress = Path(directory) / "progress.json"
+        command.append(f"--progress-file={progress}")
+        worker = pool.submit(run_worker)
+        previous = None
+        while True:
+            finished = wait([worker], timeout=0.1).done
+            try:
+                update = json.loads(progress.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                # The worker may not have reported yet or may be replacing the update.
+                update = None
+            if update is not None and update != previous:
+                on_progress(*update)
+                previous = update
+            if finished:
+                worker.result()
+                return
 
 
 def main() -> int:
@@ -81,6 +118,7 @@ def main() -> int:
     parser.add_argument("output")
     parser.add_argument("count", type=int, choices=range(1, 4))
     parser.add_argument("mode", choices=MODES)
+    parser.add_argument("--progress-file", type=Path)
     parser.add_argument("--epsilon-r", type=float, default=5.6)
     parser.add_argument("--lambda-tf", type=float, default=5.0)
     parser.add_argument("--mu-minus", type=float, default=-0.32)
@@ -91,6 +129,15 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.timeout <= MAX_TIMEOUT_MS:
         parser.error(f"timeout must be between 1 and {MAX_TIMEOUT_MS} milliseconds")
+
+    # Different gates can report from different native threads.
+    report_lock = threading.Lock()
+
+    def report(task: str, completed: int, total: int) -> None:
+        # Losing a progress update must not abort the native search.
+        with report_lock, suppress(OSError):
+            args.progress_file.write_text(json.dumps((task, completed, total)), encoding="utf-8")
+
     layout = read_fgl_layout(args.source)
     try:
         _validate_layout(layout)
@@ -106,6 +153,7 @@ def main() -> int:
         circuit = on_the_fly_sidb_circuit_design(
             hexagonalization(layout),
             timeout=args.timeout,
+            on_progress=report if args.progress_file else None,
             design_mode=design_sidb_gates_mode[args.mode],
             number_of_canvas_sidbs=args.count,
             maximal_random_design_attempts=10_000,
