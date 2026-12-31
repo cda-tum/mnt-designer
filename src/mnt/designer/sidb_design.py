@@ -16,12 +16,13 @@ from mnt.designer.grids import GateLayout
 from mnt.pyfiction.layouts import hexagonal_gate_layout
 from mnt.pyfiction.layouts.io import write_fgl_layout
 from mnt.pyfiction.physical_design import hexagonalization
+from mnt.pyfiction.sidb import sidb_layout
 from mnt.pyfiction.sidb.generators import (
     design_sidb_gates_mode,
     on_the_fly_sidb_circuit_design,
     sidb_complex_gate_design_policy,
 )
-from mnt.pyfiction.sidb.io import color_mode, write_sidb_layout_svg, write_sqd_layout
+from mnt.pyfiction.sidb.io import sidb_lattice_mode, write_sidb_layout_svg, write_sqd_layout
 from mnt.pyfiction.verification import gate_level_drvs
 
 MODES = ("QUICKCELL", "AUTOMATIC_EXHAUSTIVE_GATE_DESIGNER", "RANDOM")
@@ -52,6 +53,16 @@ def _validate_layout(layout: GateLayout) -> None:
         raise InvalidLayoutError(
             "The layout has design-rule errors. Check and repair the layout before designing SiDB gates."
         )
+
+
+def write_svg(circuit: sidb_layout, filename: str, *, preview: bool = False) -> None:
+    # Empty lattice sites cost about 175 bytes per dimer, even for a handful of SiDBs.
+    lo, hi = circuit.bounding_box()
+    dimers = (hi.x - lo.x + 1) * (hi.y - lo.y + 1)
+    if preview or dimers > 100_000:
+        write_sidb_layout_svg(circuit, filename, lattice_mode=sidb_lattice_mode.HIDE_LATTICE, sidb_size=1.15)
+    else:
+        write_sidb_layout_svg(circuit, filename)
 
 
 def write_layout(
@@ -179,7 +190,7 @@ def main() -> int:
     if Path(args.output).suffix == ".sqd":
         write_sqd_layout(circuit, args.output)
     else:
-        write_sidb_layout_svg(circuit, args.output, color_background=color_mode.DARK)
+        write_svg(circuit, args.output)
     return 0
 
 

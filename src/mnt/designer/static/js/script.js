@@ -59,6 +59,11 @@ $(document).ready(() => {
     $("#editor-status").text(message).attr("data-state", state);
   }
 
+  function markEditorSaved(code) {
+    valid_verilog = Boolean(code.trim());
+    setEditorStatus(valid_verilog ? "Saved" : "Ready", valid_verilog ? "saved" : "empty");
+  }
+
   function saveVerilog() {
     clearTimeout(editorSaveTimer);
     if (savingVerilog) {
@@ -78,15 +83,16 @@ $(document).ready(() => {
         // The next queued save must build on this write even if the editor changed meanwhile.
         if (data.success) sourceRevision = data.sourceRevision;
         if (revision !== editorRevision) return;
-        valid_verilog = data.success && Boolean(code.trim());
-        setEditorStatus(data.success ? "Saved" : "Check Verilog", data.success ? "saved" : "error");
-        if (!data.success) {
-          updateMessageArea("Failed to save Verilog: " + data.error, "danger");
-        }
+        if (data.success) markEditorSaved(code);
+        else setEditorStatus(data.error || "Check Verilog", "error");
       },
       error: function (jqXHR, textStatus, errorThrown) {
         if (revision !== editorRevision) return;
         valid_verilog = false;
+        if (jqXHR.status === 400 && jqXHR.responseJSON?.error) {
+          setEditorStatus(jqXHR.responseJSON.error, "error");
+          return;
+        }
         setEditorStatus("Save failed", "error");
         updateMessageArea(
           "Failed to save Verilog: " + (jqXHR.responseJSON?.error || errorThrown),
@@ -128,8 +134,7 @@ $(document).ready(() => {
     if (savedRevision) {
       sourceRevision = savedRevision;
       editorRevision += 1;
-      valid_verilog = Boolean(code.trim());
-      setEditorStatus(code.trim() ? "Saved" : "Ready", code.trim() ? "saved" : "empty");
+      markEditorSaved(code);
     } else {
       editorChanged();
     }
@@ -450,6 +455,7 @@ endmodule
     const showInWorkspace = () => document.getElementById("running-tasks").prepend(panel);
     const showInDialog = () => modal.querySelector(".modal-footer").prepend(panel);
     if (modal) {
+      $(modal).find(".modal-status").addClass("d-none").text("");
       showInDialog();
       // The submit button is disabled for this request. Keep Escape inside the dialog.
       modal.focus({ preventScroll: true });
@@ -496,16 +502,16 @@ endmodule
   }
 
   function runLayout(algorithm, label, params = {}) {
+    const modal = document.getElementById(algorithm + "Modal");
     if (editingLayout) {
-      updateMessageArea("Finish the current tile edit first.", "warning");
+      updateMessageArea("Finish the current tile edit first.", "warning", modal);
       return;
     }
     if (!["wiring_reduction", "optimization", "hexagonalization"].includes(algorithm) && !valid_verilog) {
-      updateMessageArea("Save valid Verilog before creating a layout.", "danger");
+      updateMessageArea("Save valid Verilog before creating a layout.", "danger", modal);
       return;
     }
 
-    const modal = document.getElementById(algorithm + "Modal");
     const progress = beginProgress(label, modal);
     $(".workflow-panel, .workspace-grid").prop("inert", true);
     $("#apply-" + algorithm).prop("disabled", true);
@@ -517,7 +523,7 @@ endmodule
       data: JSON.stringify(params),
       success(data) {
         if (!data.success) {
-          updateMessageArea(data.error, "danger");
+          updateMessageArea(data.error, "danger", modal);
           return;
         }
         if (data.changed !== false) updateLayout(data);
@@ -538,7 +544,7 @@ endmodule
         if (modal) $(modal).modal("hide");
       },
       error(xhr, _status, error) {
-        updateMessageArea(xhr.responseJSON?.error || `${label} failed: ${error}`, "danger");
+        updateMessageArea(xhr.responseJSON?.error || `${label} failed: ${error}`, "danger", modal);
       },
       complete() {
         progress.stop();
@@ -844,14 +850,15 @@ endmodule
   }
 
   // Message area update function
-  function updateMessageArea(message, type = "info") {
-    $("#message-area, .modal.show .modal-status")
+  function updateMessageArea(message, type = "info", modal = null) {
+    $(modal ? "#message-area, #" + modal.id + " .modal-status" : "#message-area")
       .removeClass("d-none alert-info alert-success alert-warning alert-danger alert-secondary")
       .addClass(`alert alert-${type}`)
       .text(message);
   }
 
-  $(".modal").on("show.bs.modal", function () {
+  // Keep results that arrive after a dialog closes available when it reopens.
+  $(".modal").on("hide.bs.modal", function () {
     $(this).find(".modal-status").addClass("d-none").text("");
   });
 
@@ -877,6 +884,7 @@ endmodule
     const wave = !hex && clocking.name === "2DDWAVE";
     $("#optimization-button, #wiring-button, #hexagonalization-button").prop("disabled", !wave);
     $("#refine-label").text(wave ? "Refine" : "Refine · Requires 2DDWave");
+    $("#export-fgl-layout-button, #export-dot-layout-button").prop("disabled", false);
     $("#export-qca-layout-button, #export-mol-qca-layout-button, #export-qcadesigner-button").prop("disabled", hex);
     $("#export-sidb-layout-button, #export-siqad-button, #sidb-gate-design-button").prop("disabled", !hex && !wave);
   }
@@ -940,7 +948,7 @@ endmodule
 
     replaceEditorCode("");
     editor.focus();
-    updateMessageArea("Editor cleared. Saving the empty editor…", "info");
+    updateMessageArea("Editor cleared.", "info");
   });
 
   function createGridNodes(newX, newY, clocking, gates) {
@@ -2011,6 +2019,7 @@ endmodule
   };
   $(Object.keys(exportFormats).map((id) => `#${id}`).join(",")).on("click", async function () {
     const [route, filename] = exportFormats[this.id];
+    const clock = currentClock;
     this.disabled = true;
     try {
       await downloadLayout(route, filename);
@@ -2018,7 +2027,8 @@ endmodule
     } catch (error) {
       updateMessageArea("Could not export layout: " + error.message, "danger");
     } finally {
-      this.disabled = false;
+      // A replacement grid already set which exports are available.
+      if (currentClock === clock) this.disabled = false;
     }
   });
 
@@ -2044,17 +2054,17 @@ endmodule
     const controls = this.querySelectorAll("input, select");
     button.disabled = true;
     controls.forEach((control) => { control.disabled = true; });
-    const progress = beginProgress("SiDB gate design", document.getElementById("sidbGateDesignModal"));
-    $("#sidbGateDesignModal .modal-status").addClass("d-none");
+    const modal = document.getElementById("sidbGateDesignModal");
+    const progress = beginProgress("SiDB gate design", modal);
     try {
       await downloadLayout("/design_sidb_layout", filename, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken, "X-Progress-ID": progress.id },
         body: JSON.stringify(params),
       });
-      updateMessageArea(`Downloading ${filename}. The layout on the canvas is unchanged.`, "success");
+      updateMessageArea(`Downloading ${filename}. The layout on the canvas is unchanged.`, "success", modal);
     } catch (error) {
-      updateMessageArea("Could not design SiDB gates: " + error.message, "danger");
+      updateMessageArea("Could not design SiDB gates: " + error.message, "danger", modal);
     } finally {
       button.disabled = false;
       controls.forEach((control) => { control.disabled = false; });

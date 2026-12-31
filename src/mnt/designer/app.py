@@ -47,7 +47,7 @@ from mnt.pyfiction.physical_design import (
 )
 from mnt.pyfiction.physical_design.path_finding import a_star
 from mnt.pyfiction.qca.io import write_qca_layout, write_qca_layout_svg
-from mnt.pyfiction.sidb.io import sidb_lattice_mode, write_sidb_layout_svg, write_sqd_layout
+from mnt.pyfiction.sidb.io import write_sqd_layout
 from mnt.pyfiction.verification import (
     count_gate_types,
     critical_path_length_and_throughput,
@@ -70,6 +70,9 @@ app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # Entire request, including 
 app.config["TRUSTED_HOSTS"] = ["localhost", "127.0.0.1", "[::1]"] + [
     host.strip() for host in os.environ.get("MNT_DESIGNER_TRUSTED_HOSTS", "").split(",") if host.strip()
 ]
+
+# DOT and both QCA SVG writers visit every tile, including empty ones.
+_MAX_DRAWING_TILES = 250_000
 
 # Layouts and networks are process-local; use a single worker for hosted instances.
 layouts = {}
@@ -274,10 +277,10 @@ def create_layout(reset):
     session_id = session["session_id"]
     layout = layouts.get(session_id)
     was_hex = isinstance(layout, hexagonal_gate_layout)
-    try:
-        hexagonal, scheme = grids.settings(data, grids.SCHEMES, hexagonal=was_hex and not reset)
-    except ValueError as error:
-        return jsonify(success=False, error=str(error)), 400
+    settings = grids.settings(data, grids.SCHEMES, hexagonal=was_hex and not reset)
+    if settings is None:
+        return jsonify(success=False, error="Choose a supported grid and clocking scheme."), 400
+    hexagonal, scheme = settings
 
     try:
         extent = (width, height, 2)
@@ -842,6 +845,8 @@ def export_dot_layout(layout, _revision):
         if not layout:
             return jsonify({"success": False, "error": "Layout not found."})
 
+        if layout.width() * layout.height() > _MAX_DRAWING_TILES:
+            return jsonify(success=False, error="Grid too large for DOT. Export the gate-level FGL instead."), 422
         return _send_layout_file(layout, write_dot_layout, "layout.dot", "application/dot")
 
     except Exception:
@@ -907,7 +912,7 @@ def export_cell_layout(layout, _revision, technology):
         ("qca", "svg"): (write_qca_layout_svg, "layout_qca.svg"),
         ("qca", "qca"): (write_qca_layout, "layout_qca.qca"),
         ("mol_qca", "svg"): (write_mol_qca_layout_svg, "layout_mol_qca.svg"),
-        ("sidb", "svg"): (write_sidb_layout_svg, "layout_sidb.svg"),
+        ("sidb", "svg"): (sidb_design.write_svg, "layout_sidb.svg"),
         ("sidb", "sqd"): (write_sqd_layout, "layout_sidb.sqd"),
     }.get((technology, file_format))
     if output is None or (preview and file_format != "svg"):
@@ -927,14 +932,17 @@ def export_cell_layout(layout, _revision, technology):
                 return jsonify(success=False, error=error), 422
             cells = apply_bestagon_library(sidb_design.bestagon_grid(layout))
             count = cells.num_dots()
-            if preview:
-                # Drawing every empty lattice site can dwarf the actual circuit.
-                options = {"lattice_mode": sidb_lattice_mode.HIDE_LATTICE, "sidb_size": 1.15}
-        elif technology == "mol_qca":
-            cells = apply_sim7_mol_library(layout)
-            count = cells.num_cells()
+            if file_format == "svg":
+                options["preview"] = preview
         else:
-            cells = apply_qca_one_library(layout)
+            if file_format == "svg":
+                tiles = layout.width() * layout.height()
+                if tiles > _MAX_DRAWING_TILES:
+                    return jsonify(success=False, error="Grid too large for QCA SVG. Resize it or export FGL."), 422
+                # Detailed QCA drawings include a clock zone for each empty tile.
+                if technology == "qca" and tiles > 10_000:
+                    options["simple"] = True
+            cells = apply_sim7_mol_library(layout) if technology == "mol_qca" else apply_qca_one_library(layout)
             count = cells.num_cells()
 
         if preview and count > 10_000:
@@ -1127,11 +1135,15 @@ def get_verilog_code():
         return _internal_error_response(), 500
 
 
-def _read_verilog(code):
+def _save_verilog(code, *, return_code=False):
     with tempfile.TemporaryDirectory(prefix="mnt-designer-") as directory:
         path = Path(directory) / "network.v"
         path.write_text(code, encoding="utf-8")
-        return read_network(str(path))
+        try:
+            network = read_network(str(path))
+        except RuntimeError:
+            return jsonify(success=False, error="Check the Verilog syntax and name the main module 'top'."), 400
+    return _store_source(code, network, return_code=return_code)
 
 
 @app.route("/save_verilog_code", methods=["POST"])
@@ -1140,7 +1152,7 @@ def save_verilog_code():
         data = request.json
         code = data.get("code", "")
 
-        return _store_source(code, _read_verilog(code))
+        return _save_verilog(code)
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -1155,11 +1167,9 @@ def import_verilog_code():
         if not uploaded_file:
             return jsonify({"success": False, "error": "No file provided."})
 
-        # Read the file content
-        code = uploaded_file.read().decode("utf-8")
-
-        return _store_source(code, _read_verilog(code), return_code=True)
-
+        return _save_verilog(uploaded_file.read().decode("utf-8"), return_code=True)
+    except UnicodeDecodeError:
+        return jsonify(success=False, error="Choose a UTF-8 encoded Verilog file."), 400
     except RequestEntityTooLarge:
         raise
     except Exception:
@@ -1378,10 +1388,10 @@ def apply_exact(on_progress, network):
         both_axes = "upper_bound_x" in options and "upper_bound_y" in options
         if fixed_size and "upper_bound_area" not in options and not both_axes:
             return jsonify(success=False, error="For a fixed size, set the area or both dimensions."), 400
-        try:
-            hexagonal, scheme = grids.settings(data, grids.EXACT_SCHEMES)
-        except ValueError as error:
-            return jsonify(success=False, error=str(error)), 400
+        settings = grids.settings(data, grids.EXACT_SCHEMES)
+        if settings is None:
+            return jsonify(success=False, error="Choose a supported grid and clocking scheme."), 400
+        hexagonal, scheme = settings
         if hexagonal:
             options.update(layout_type=hexagonal_gate_layout, layout_arrangement=arrangement.EVEN_ROW)
         layout = exact(
@@ -1407,8 +1417,8 @@ def apply_exact(on_progress, network):
 
 
 def _refinement_error(layout):
-    if not layout:
-        return "Create or import a layout first."
+    if layout is None or layout.is_empty():
+        return "Place or import a circuit first."
     if not grids.is_2ddwave(layout):
         return "This operation requires a Cartesian layout with 2DDWave clocking."
     _, errors = gate_level_drvs(layout)
@@ -1417,22 +1427,26 @@ def _refinement_error(layout):
     return None
 
 
+def _store_refinement(original, candidate, **details):
+    if not _can_crop(candidate):
+        return jsonify(success=False, error="The result would crop a delay or routing restriction."), 422
+    if gate_level_drvs(candidate)[1] or equivalence_checking(original, candidate) == eq_type.NO:
+        return jsonify(success=False, error="The result failed verification. The original layout is unchanged."), 422
+    return _store_layout(candidate, **details)
+
+
 @app.post("/apply_hexagonalization")
 @_edits_layout
 @_with_progress
 def apply_hexagonalization(on_progress):
     layout = layouts.get(session["session_id"])
-    if layout is None or layout.is_empty():
-        return jsonify(success=False, error="Create a 2DDWave circuit first."), 422
     if error := _refinement_error(layout):
         return jsonify(success=False, error=error), 422
     if error := grids.conversion_error(layout):
         return jsonify(success=False, error=error), 422
     try:
         candidate = hexagonalization(layout, on_progress=on_progress)
-        if gate_level_drvs(candidate)[1] or equivalence_checking(layout, candidate) == eq_type.NO:
-            return jsonify(success=False, error="Could not preserve the circuit on a hexagonal grid."), 422
-        return _store_layout(candidate)
+        return _store_refinement(layout, candidate)
     except (ValueError, RuntimeError, OverflowError):
         return jsonify(success=False, error="This circuit could not be hexagonalized."), 422
 
@@ -1451,9 +1465,7 @@ def apply_wiring_reduction(on_progress):
         before, after = original.num_wires(), candidate.num_wires()
         if after >= before:
             return jsonify(success=True, wiresBefore=before, wiresAfter=before, changed=False)
-        if gate_level_drvs(candidate)[1] or equivalence_checking(original, candidate) == eq_type.NO:
-            return jsonify(success=False, error="The reduced layout failed verification. The original is unchanged.")
-        return _store_layout(candidate, wiresBefore=before, wiresAfter=after, changed=True)
+        return _store_refinement(original, candidate, wiresBefore=before, wiresAfter=after, changed=True)
     except ValueError:
         return jsonify(success=False, error="Wire reduction requires a connected 2DDWave layout with valid routes.")
     except Exception:
@@ -1480,7 +1492,7 @@ def apply_optimization(on_progress):
             timeout=int(data["timeout"]),
         )
 
-        return _store_layout(layout)
+        return _store_refinement(original, layout)
     except RequestEntityTooLarge:
         raise
     except Exception:

@@ -139,6 +139,7 @@ assert.equal(pending[3].url, "/reset_editor", "failed import must not discard a 
 complete(pending[3]);
 assert.equal(context.subject.valid, false);
 assert.equal(editor.getValue(), "");
+assert.equal(statuses["#editor-status"], "Ready");
 console.log("PASS: serialized saves, immediate invalidation, stale replies, confirmation, and empty-editor recovery");
 
 // Use the actual algorithm callbacks: invalid forms must stop before any request.
@@ -205,7 +206,9 @@ console.log("PASS: algorithm forms validate before submitting and preserve optio
   vm.createContext(feedback);
   vm.runInContext(source.slice(source.indexOf("  // Message area update function"), source.indexOf("  // Handle layout creation")), feedback);
   vm.runInContext('updateMessageArea("Visible failure", "danger")', feedback);
-  assert.ok(selected.includes(".modal.show .modal-status"), "feedback must include the open dialog");
+  assert.equal(selected, "#message-area");
+  vm.runInContext('updateMessageArea("Visible failure", "danger", { id: "sidbGateDesignModal" })', feedback);
+  assert.equal(selected, "#message-area, #sidbGateDesignModal .modal-status");
   assert.equal(message, "Visible failure");
   feedback.$ = Object.assign(() => ({ on(_event, callback) { callback(); } }), { ajax: dollar.ajax });
   feedback.updateMessageArea = (value) => { message = value; };

@@ -97,11 +97,11 @@ def clock_grid(layout: GateLayout):
     }
 
 
-def settings(data: dict, schemes: dict[str, str], *, hexagonal: bool = False) -> tuple[bool, str]:
+def settings(data: dict, schemes: dict[str, str], *, hexagonal: bool = False) -> tuple[bool, str] | None:
     grid = data.get("grid", "hexagonal" if hexagonal else "cartesian")
     if grid not in ("cartesian", "hexagonal"):
-        raise ValueError("Choose a Cartesian or hexagonal grid.")
+        return None
     scheme = data.get("scheme", "ROW" if grid == "hexagonal" else "2DDWAVE")
     if not isinstance(scheme, str) or scheme.upper() not in (("ROW",) if grid == "hexagonal" else schemes):
-        raise ValueError("Choose a supported clocking scheme for this grid.")
+        return None
     return grid == "hexagonal", scheme.upper()

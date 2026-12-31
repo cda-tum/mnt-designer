@@ -127,8 +127,9 @@ in and save the drawing. **Export** offers the same formats.
 | Molecular QCA (SIM(7)) | Cartesian | SVG |
 | SiDB (Bestagon) | Cartesian 2DDWave or hexagonal ROW | SVG, SiQAD (`.sqd`) |
 
-Previews support up to 10,000 mapped cells and omit empty SiDB lattice sites. Use **Export** for larger
-layouts, an SVG with the full SiDB lattice, or a gate-level drawing in DOT format.
+Previews support up to 10,000 mapped cells. SiDB drawings omit empty lattice sites in previews and when
+the circuit spans more than 100,000 dimers. QCA ONE uses a simplified SVG above 10,000 tiles.
+For grids above 250,000 tiles, use FGL or QCADesigner instead of DOT or QCA SVG.
 
 ### Reopen a layout
 

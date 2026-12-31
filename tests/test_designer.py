@@ -100,6 +100,23 @@ def test_sparse_canvas_preserves_occupied_tiles_and_compact_clock_grid(client):
     assert len(rows) == len(rows[0]) == 4
 
 
+def test_sparse_drawings_limit_empty_space_without_blocking_native_exports(client):
+    layout = designer.cartesian_gate_layout((150, 150), "2DDWave")
+    for x in (0, 15):
+        layout.create_po(layout.create_pi(f"a{x}", (x, 0)), f"y{x}", (x + 1, 0))
+    set_layout(client, layout)
+    for route in ("/export_qca_layout?preview=1", "/export_sidb_layout"):
+        drawing = client.get(route)
+        assert drawing.mimetype == "image/svg+xml"
+        assert len(drawing.data) < 100_000
+
+    layout.resize((501, 501))
+    for route in ("/export_dot_layout", "/export_qca_layout?preview=1", "/export_mol_qca_layout"):
+        assert client.get(route).status_code == 422
+    for route in ("/export_layout", "/export_qca_layout?format=qca", "/export_sidb_layout?format=sqd"):
+        assert client.get(route).status_code == 200
+
+
 def post(client, route, payload=None, *, success=True):
     response = client.post(route, json=payload or {})
     assert response.is_json, response.get_data(as_text=True)
@@ -517,6 +534,10 @@ def test_oversized_uploads_rejected_before_parsing(placed, monkeypatch, route, e
 def test_import_verilog_and_safe_layout_edits(client):
     imported = client.post("/import_verilog_code", data={"file": (io.BytesIO(VERILOG.encode()), "example.v")})
     assert imported.get_json()["success"] and imported.get_json()["code"] == VERILOG
+    assert client.post("/save_verilog_code", json={"code": "module incomplete("}).status_code == 400
+    invalid = client.post("/import_verilog_code", data={"file": (io.BytesIO(b"\xff"), "broken.v")})
+    assert invalid.status_code == 400 and "UTF-8" in invalid.get_json()["error"]
+    assert client.get("/get_verilog_code").get_json() == imported.get_json()
     post(client, "/create_layout", {"x": 3, "y": 3})
     for x, y in ((0, 0), (2, 2)):
         place(client, "pi", x, y)
@@ -544,6 +565,24 @@ def test_canvas_clocks_follow_native_layout_after_resize(client, scheme):
             row = grid["rows"][y % len(grid["rows"])]
             for x in range(width):
                 assert row[x % len(row)] == layout.get_clock_number((x, y)) + 1
+
+
+def test_refinement_preserves_empty_grid(client):
+    original = post(client, "/reset_layout", {"x": 9, "y": 8})
+    for route in ("/apply_optimization", "/apply_wiring_reduction", "/apply_hexagonalization"):
+        post(client, route, {"timeout": 1000}, success=False)
+        assert client.get("/get_layout").get_json() == original
+
+
+def test_optimization_cannot_crop_an_empty_tile_with_a_delay(placed):
+    post(placed, "/create_layout", {"x": 9, "y": 8})
+    with placed.session_transaction() as session:
+        designer.layouts[session["session_id"]].assign_synchronization_element((8, 7), 2)
+    original = placed.get("/get_layout").get_json()
+    result = post(placed, "/apply_optimization", {"timeout": 1000}, success=False)
+    assert "crop" in result["error"]
+    assert placed.get("/get_layout").get_json() == original
+    assert placed.get("/export_layout").status_code == 200
 
 
 def test_refinement_rejects_other_clocking_without_replacing_canvas(client):
